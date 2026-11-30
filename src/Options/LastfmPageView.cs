@@ -65,6 +65,7 @@ namespace Emby.Plugins.Lastfm.Options
                 configuration.MinScrobbleSeconds = _options.MinScrobbleSeconds;
                 configuration.ScrobblePercent = _options.ScrobblePercent;
                 configuration.ArtistAliases = _options.ArtistAliases;
+                configuration.ScriptOverrides = _options.ScriptOverrides;
 
                 plugin.UpdateConfiguration(configuration);
             }
@@ -111,6 +112,8 @@ namespace Emby.Plugins.Lastfm.Options
                 {
                     options.ArtistAliases = configuration.ArtistAliases;
                 }
+
+                options.ScriptOverrides = configuration.ScriptOverrides;
             }
 
             return options;

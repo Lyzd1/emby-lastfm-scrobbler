@@ -51,6 +51,11 @@ namespace Emby.Plugins.Lastfm.Options
         [MaxValue(100)]
         public int ScrobblePercent { get; set; } = 90;
 
+        [DisplayName("强制字形表")]
+        [Description("每行一条「艺术家=简体」或「艺术家=繁体」，用于覆盖自动判断（自动判断只看当次播放的那张专辑）。")]
+        [EditMultiline(6)]
+        public string ScriptOverrides { get; set; } = string.Empty;
+
         [DisplayName("艺术家别名表")]
         [Description("每行一条「库内名=Last.fm 名」，例如 优里=Yuuri。中文名默认自动转繁体；跨语言别名解析成功后会自动追加到这里。")]
         [EditMultiline(8)]

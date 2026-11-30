@@ -60,7 +60,7 @@ namespace Emby.Plugins.Lastfm.Playback
             IJsonSerializer jsonSerializer)
         {
             _jsonSerializer = jsonSerializer;
-            _scriptCachePath = Path.Combine(applicationPaths.PluginConfigurationsPath, "EmbyLastfmAlbumScript.json");
+            _scriptCachePath = Path.Combine(applicationPaths.PluginConfigurationsPath, "EmbyLastfmArtistScript.json");
             LoadScriptCache();
             _logger = logger;
             _sessionManager = sessionManager;
@@ -489,6 +489,18 @@ namespace Emby.Plugins.Lastfm.Playback
 
             var key = string.IsNullOrWhiteSpace(libraryArtist) ? resolved.Name : libraryArtist.Trim();
 
+            // 强制字形表优先于自动判断（自动判断只看当次播放的那张专辑）。
+            var forced = FindScriptOverride(key);
+            if (forced == "s")
+            {
+                return new ArtistScriptDecision { Script = "s", ArtistName = ChineseConverter.ToSimplified(resolved.Name) };
+            }
+
+            if (forced == "t")
+            {
+                return new ArtistScriptDecision { Script = "t", ArtistName = resolved.Name };
+            }
+
             lock (_scriptLock)
             {
                 ArtistScriptDecision cached;
@@ -535,6 +547,47 @@ namespace Emby.Plugins.Lastfm.Playback
                          " (submit as '" + decision.ArtistName + "', album sample='" + album + "').");
 
             return decision;
+        }
+
+        /// <summary>解析「强制字形表」：每行 "艺术家=简体|繁体|s|t"。</summary>
+        private string FindScriptOverride(string artist)
+        {
+            var text = _configuration()?.ScriptOverrides;
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return null;
+            }
+
+            foreach (var rawLine in text.Split('\n'))
+            {
+                var line = rawLine.Trim();
+                var separator = line.IndexOf('=');
+                if (separator <= 0)
+                {
+                    continue;
+                }
+
+                var name = line.Substring(0, separator).Trim();
+                var value = line.Substring(separator + 1).Trim();
+                if (!string.Equals(name, artist, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (value == "简体" || string.Equals(value, "s", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(value, "simplified", StringComparison.OrdinalIgnoreCase))
+                {
+                    return "s";
+                }
+
+                if (value == "繁体" || string.Equals(value, "t", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(value, "traditional", StringComparison.OrdinalIgnoreCase))
+                {
+                    return "t";
+                }
+            }
+
+            return null;
         }
 
         private static bool HasImage(LastfmAlbumInfo info)

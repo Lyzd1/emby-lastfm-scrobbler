@@ -40,5 +40,10 @@ namespace Emby.Plugins.Lastfm
         /// Multi-line alias table, "<c>library artist=Last.fm artist</c>" per line.
         /// </summary>
         public string ArtistAliases { get; set; } = DefaultAliases;
+
+        /// <summary>
+        /// 强制字形表：每行 "<艺术家>=简体" 或 "<艺术家>=繁体"，优先级高于自动判断。
+        /// </summary>
+        public string ScriptOverrides { get; set; } = string.Empty;
     }
 }
