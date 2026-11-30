@@ -2,16 +2,19 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using Emby.Plugins.Lastfm.Lastfm;
 using MediaBrowser.Controller.Entities.Audio;
+using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Session;
 using System.Linq;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Logging;
+using MediaBrowser.Model.Serialization;
 
 namespace Emby.Plugins.Lastfm.Playback
 {
@@ -33,8 +36,10 @@ namespace Emby.Plugins.Lastfm.Playback
         private readonly ArtistResolver _resolver;
         private readonly Func<PluginConfiguration> _configuration;
 
-        private readonly ConcurrentDictionary<string, string> _albumCache =
-            new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+        private readonly IJsonSerializer _jsonSerializer;
+        private readonly string _scriptCachePath;
+        private readonly Dictionary<string, string> _artistScript = new Dictionary<string, string>(StringComparer.Ordinal);
+        private readonly object _scriptLock = new object();
 
         private readonly ConcurrentDictionary<string, PlaybackState> _states =
             new ConcurrentDictionary<string, PlaybackState>(StringComparer.Ordinal);
@@ -49,8 +54,13 @@ namespace Emby.Plugins.Lastfm.Playback
             IUserDataManager userDataManager,
             LastfmClient client,
             ArtistResolver resolver,
-            Func<PluginConfiguration> configuration)
+            Func<PluginConfiguration> configuration,
+            IApplicationPaths applicationPaths,
+            IJsonSerializer jsonSerializer)
         {
+            _jsonSerializer = jsonSerializer;
+            _scriptCachePath = Path.Combine(applicationPaths.PluginConfigurationsPath, "EmbyLastfmAlbumScript.json");
+            LoadScriptCache();
             _logger = logger;
             _sessionManager = sessionManager;
             _userDataManager = userDataManager;
@@ -310,8 +320,10 @@ namespace Emby.Plugins.Lastfm.Playback
         /// 艺术家名不含汉字（如 Yuuri / IU）时原样返回。
         /// </summary>
         /// <summary>
-        /// 选择专辑名：简繁两个候选里，**优先有封面的条目**，都有封面时取 playcount 更高的。
-        /// 实测「天外來物」繁体条目听众 19446 但没有封面，简体「天外来物」8180 却有图 —— 必须按封面优先。
+        /// 专辑名字形选择（按艺术家固化）：
+        /// 1) 首次遇到该艺术家时，先看繁体专辑有没有封面；
+        /// 2) 没有封面再看简体专辑有没有封面；
+        /// 3) 结果按艺术家缓存（有封面优先，都没有则用繁体），之后该艺术家所有专辑都按这个字形走，不再反复判断。
         /// </summary>
         private async Task<string> ResolveAlbumAsync(string album, ResolvedArtist artist, CancellationToken cancellationToken)
         {
@@ -320,50 +332,107 @@ namespace Emby.Plugins.Lastfm.Playback
                 return album;
             }
 
-            var cacheKey = artist.Name + "|" + album;
-            string cached;
-            if (_albumCache.TryGetValue(cacheKey, out cached))
+            string decided;
+            lock (_scriptLock)
             {
-                return cached;
+                _artistScript.TryGetValue(artist.Name, out decided);
             }
 
-            var candidates = new List<string>
+            if (string.Equals(decided, "s", StringComparison.Ordinal))
             {
-                ChineseConverter.ToTraditional(album),
-                ChineseConverter.ToSimplified(album),
-                album
-            };
+                return ChineseConverter.ToSimplified(album);
+            }
 
-            string best = null;
-            var bestHasImage = false;
-            long bestPlays = -1;
-
-            foreach (var candidate in candidates.Where(c => !string.IsNullOrWhiteSpace(c)).Distinct(StringComparer.Ordinal))
+            if (string.Equals(decided, "t", StringComparison.Ordinal))
             {
-                var info = await _client.GetAlbumInfoAsync(artist.Name, candidate, cancellationToken).ConfigureAwait(false);
-                if (info == null)
+                return ChineseConverter.ToTraditional(album);
+            }
+
+            var traditional = ChineseConverter.ToTraditional(album);
+            var traditionalInfo = await _client.GetAlbumInfoAsync(artist.Name, traditional, cancellationToken).ConfigureAwait(false);
+            var traditionalHasImage = HasImage(traditionalInfo);
+
+            string chosen;
+            string script;
+
+            if (traditionalHasImage)
+            {
+                chosen = string.IsNullOrWhiteSpace(traditionalInfo.name) ? traditional : traditionalInfo.name;
+                script = "t";
+            }
+            else
+            {
+                var simplified = ChineseConverter.ToSimplified(album);
+                var simplifiedInfo = await _client.GetAlbumInfoAsync(artist.Name, simplified, cancellationToken).ConfigureAwait(false);
+                if (HasImage(simplifiedInfo))
                 {
-                    continue;
+                    chosen = string.IsNullOrWhiteSpace(simplifiedInfo.name) ? simplified : simplifiedInfo.name;
+                    script = "s";
                 }
-
-                var hasImage = info.image != null && info.image.Any(i => !string.IsNullOrWhiteSpace(i.text));
-                long plays;
-                long.TryParse(info.playcount, out plays);
-
-                if (best == null
-                    || (hasImage && !bestHasImage)
-                    || (hasImage == bestHasImage && plays > bestPlays))
+                else
                 {
-                    best = string.IsNullOrWhiteSpace(info.name) ? candidate : info.name;
-                    bestHasImage = hasImage;
-                    bestPlays = plays;
+                    chosen = traditional;
+                    script = "t";
                 }
             }
 
-            var result = best ?? album;
-            _albumCache[cacheKey] = result;
-            _logger.Info(LogPrefix + "Album resolved: '" + album + "' -> '" + result + "' (hasImage=" + bestHasImage + ", playcount=" + bestPlays + ").");
-            return result;
+            lock (_scriptLock)
+            {
+                _artistScript[artist.Name] = script;
+                SaveScriptCache();
+            }
+
+            _logger.Info(LogPrefix + "Album script decided for artist '" + artist.Name + "': " +
+                         (script == "s" ? "简体" : "繁体") + " (album='" + album + "' -> '" + chosen + "').");
+
+            return chosen;
+        }
+
+        private static bool HasImage(LastfmAlbumInfo info)
+        {
+            return info != null && info.image != null && info.image.Any(i => !string.IsNullOrWhiteSpace(i.text));
+        }
+
+        private void LoadScriptCache()
+        {
+            try
+            {
+                if (!File.Exists(_scriptCachePath))
+                {
+                    return;
+                }
+
+                var json = File.ReadAllText(_scriptCachePath);
+                var loaded = _jsonSerializer.DeserializeFromString<Dictionary<string, string>>(json);
+                if (loaded == null)
+                {
+                    return;
+                }
+
+                lock (_scriptLock)
+                {
+                    foreach (var pair in loaded)
+                    {
+                        _artistScript[pair.Key] = pair.Value;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.ErrorException(LogPrefix + "Failed to load album script cache.", ex);
+            }
+        }
+
+        private void SaveScriptCache()
+        {
+            try
+            {
+                File.WriteAllText(_scriptCachePath, _jsonSerializer.SerializeToString(_artistScript));
+            }
+            catch (Exception ex)
+            {
+                _logger.ErrorException(LogPrefix + "Failed to save album script cache.", ex);
+            }
         }
 
         private static string AdaptText(string text, ResolvedArtist artist)

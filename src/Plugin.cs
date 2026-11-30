@@ -54,7 +54,7 @@ namespace Emby.Plugins.Lastfm
 
             var client = new LastfmClient(httpClient, jsonSerializer, _logger, () => _configuration);
             var resolver = new ArtistResolver(applicationPaths, _logger, jsonSerializer, client, () => _configuration, LearnAlias);
-            _scrobbler = new ScrobblerService(_logger, sessionManager, userDataManager, client, resolver, () => _configuration);
+            _scrobbler = new ScrobblerService(_logger, sessionManager, userDataManager, client, resolver, () => _configuration, applicationPaths, jsonSerializer);
 
             _logger.Info(LogPrefix + "Plugin loaded. Now playing=" +
                          (_configuration.EnableNowPlaying ? "on" : "off") + ", scrobbling=" +
