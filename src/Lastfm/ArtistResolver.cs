@@ -202,6 +202,40 @@ namespace Emby.Plugins.Lastfm.Lastfm
                 return new ResolvedArtist(name, ParseListeners(traditionalInfo.stats?.listeners));
             }
 
+            // 3.5) 繁体条目查不到时，用 artist.search 找近名候选（Last.fm 可能用罗马字/英文登记）。
+            try
+            {
+                var searchResults = await _client.SearchArtistsAsync(rawArtist, SearchLimit, cancellationToken).ConfigureAwait(false);
+                foreach (var match in searchResults)
+                {
+                    if (match == null || string.IsNullOrWhiteSpace(match.name) || !IsAcceptable(rawArtist, match.name))
+                    {
+                        continue;
+                    }
+
+                    var searchInfo = await _client.GetArtistInfoAsync(match.name, cancellationToken).ConfigureAwait(false);
+                    if (searchInfo == null || string.IsNullOrWhiteSpace(searchInfo.name))
+                    {
+                        continue;
+                    }
+
+                    var searchName = searchInfo.name.Trim();
+                    _logger.Info(LogPrefix + "Artist resolved by search: '" + rawArtist + "' -> '" + searchName + "'.");
+
+                    if (_onAliasLearned != null
+                        && !string.Equals(searchName, ChineseConverter.ToTraditional(rawArtist), StringComparison.OrdinalIgnoreCase))
+                    {
+                        _onAliasLearned(rawArtist, searchName);
+                    }
+
+                    return new ResolvedArtist(searchName, ParseListeners(searchInfo.stats?.listeners));
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.ErrorException(LogPrefix + "artist.search fallback failed for '" + rawArtist + "'.", ex);
+            }
+
             // 4) 繁体条目不存在时退回简体，避免凭空创建新条目。
             var simplified = ChineseConverter.ToSimplified(rawArtist);
             var simplifiedInfo = await _client.GetArtistInfoAsync(simplified, cancellationToken).ConfigureAwait(false);
