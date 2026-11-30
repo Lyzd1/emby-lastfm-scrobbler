@@ -38,7 +38,8 @@ namespace Emby.Plugins.Lastfm.Playback
 
         private readonly IJsonSerializer _jsonSerializer;
         private readonly string _scriptCachePath;
-        private readonly Dictionary<string, string> _artistScript = new Dictionary<string, string>(StringComparer.Ordinal);
+        private readonly Dictionary<string, ArtistScriptDecision> _artistScript =
+            new Dictionary<string, ArtistScriptDecision>(StringComparer.Ordinal);
         private readonly object _scriptLock = new object();
 
         private readonly ConcurrentDictionary<string, PlaybackState> _states =
@@ -319,232 +320,6 @@ namespace Emby.Plugins.Lastfm.Playback
         /// 专辑名与曲名跟随艺术家字形：繁体艺术家→转繁体，简体艺术家→转简体；
         /// 艺术家名不含汉字（如 Yuuri / IU）时原样返回。
         /// </summary>
-        /// <summary>
-        /// 专辑名字形选择（按艺术家固化）：
-        /// 1) 首次遇到该艺术家时，先看繁体专辑有没有封面；
-        /// 2) 没有封面再看简体专辑有没有封面；
-        /// 3) 结果按艺术家缓存（有封面优先，都没有则用繁体），之后该艺术家所有专辑都按这个字形走，不再反复判断。
-        /// </summary>
-        private async Task<string> ResolveAlbumAsync(string album, ResolvedArtist artist, CancellationToken cancellationToken)
-        {
-            if (string.IsNullOrWhiteSpace(album) || artist == null || !artist.HasHan || !ChineseConverter.HasHan(album))
-            {
-                return album;
-            }
-
-            string decided;
-            lock (_scriptLock)
-            {
-                _artistScript.TryGetValue(artist.Name, out decided);
-            }
-
-            if (string.Equals(decided, "s", StringComparison.Ordinal))
-            {
-                return ChineseConverter.ToSimplified(album);
-            }
-
-            if (string.Equals(decided, "t", StringComparison.Ordinal))
-            {
-                return ChineseConverter.ToTraditional(album);
-            }
-
-            var traditional = ChineseConverter.ToTraditional(album);
-            var traditionalInfo = await _client.GetAlbumInfoAsync(artist.Name, traditional, cancellationToken).ConfigureAwait(false);
-            var traditionalHasImage = HasImage(traditionalInfo);
-
-            string chosen;
-            string script;
-
-            if (traditionalHasImage)
-            {
-                chosen = string.IsNullOrWhiteSpace(traditionalInfo.name) ? traditional : traditionalInfo.name;
-                script = "t";
-            }
-            else
-            {
-                var simplified = ChineseConverter.ToSimplified(album);
-                var simplifiedInfo = await _client.GetAlbumInfoAsync(artist.Name, simplified, cancellationToken).ConfigureAwait(false);
-                if (HasImage(simplifiedInfo))
-                {
-                    chosen = string.IsNullOrWhiteSpace(simplifiedInfo.name) ? simplified : simplifiedInfo.name;
-                    script = "s";
-                }
-                else
-                {
-                    chosen = traditional;
-                    script = "t";
-                }
-            }
-
-            lock (_scriptLock)
-            {
-                _artistScript[artist.Name] = script;
-                SaveScriptCache();
-            }
-
-            _logger.Info(LogPrefix + "Album script decided for artist '" + artist.Name + "': " +
-                         (script == "s" ? "简体" : "繁体") + " (album='" + album + "' -> '" + chosen + "').");
-
-            return chosen;
-        }
-
-        private static bool HasImage(LastfmAlbumInfo info)
-        {
-            return info != null && info.image != null && info.image.Any(i => !string.IsNullOrWhiteSpace(i.text));
-        }
-
-        private void LoadScriptCache()
-        {
-            try
-            {
-                if (!File.Exists(_scriptCachePath))
-                {
-                    return;
-                }
-
-                var json = File.ReadAllText(_scriptCachePath);
-                var loaded = _jsonSerializer.DeserializeFromString<Dictionary<string, string>>(json);
-                if (loaded == null)
-                {
-                    return;
-                }
-
-                lock (_scriptLock)
-                {
-                    foreach (var pair in loaded)
-                    {
-                        _artistScript[pair.Key] = pair.Value;
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.ErrorException(LogPrefix + "Failed to load album script cache.", ex);
-            }
-        }
-
-        private void SaveScriptCache()
-        {
-            try
-            {
-                File.WriteAllText(_scriptCachePath, _jsonSerializer.SerializeToString(_artistScript));
-            }
-            catch (Exception ex)
-            {
-                _logger.ErrorException(LogPrefix + "Failed to save album script cache.", ex);
-            }
-        }
-
-        private static string AdaptText(string text, ResolvedArtist artist)
-        {
-            if (string.IsNullOrEmpty(text) || artist == null || !artist.HasHan || !ChineseConverter.HasHan(text))
-            {
-                return text;
-            }
-
-            return artist.IsTraditional ? ChineseConverter.ToTraditional(text) : ChineseConverter.ToSimplified(text);
-        }
-
-
-        /// <summary>
-        /// 播放进度保存事件（Emby 4.9 实测更可靠）：PlaybackStart / PlaybackProgress / PlaybackStop
-        /// 都会走到这里，用它驱动 now playing 与 scrobble。
-        /// </summary>
-        private void OnUserDataSaved(object sender, UserDataSaveEventArgs e)
-        {
-            try
-            {
-                var item = e?.Item as Audio;
-                if (item == null)
-                {
-                    return;
-                }
-
-                var config = _configuration();
-                if (config == null)
-                {
-                    return;
-                }
-
-                var position = ToSeconds(e.UserData?.PlaybackPositionTicks ?? 0);
-                var duration = GetDurationSeconds(item);
-                var key = (e.User?.Id.ToString("N") ?? "-") + "|" + item.Id.ToString("N", CultureInfo.InvariantCulture);
-                var state = _states.GetOrAdd(key, _ => new PlaybackState());
-
-                bool fireNowPlaying = false;
-                bool fireScrobble = false;
-
-                lock (state)
-                {
-                    state.LastUpdateUtc = DateTime.UtcNow;
-                    state.PositionSeconds = position;
-                    state.DurationSeconds = duration;
-                    state.Artist = GetArtist(item);
-                    state.TrackName = item.Name;
-                    state.Album = item.Album;
-                    if (state.StartedAtUnix <= 0)
-                    {
-                        state.StartedAtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                    }
-
-                    _logger.Info(LogPrefix + "UserDataSaved: item='" + (item.Name ?? string.Empty) + "', reason=" + e.SaveReason +
-                                 ", position=" + position.ToString("0", CultureInfo.InvariantCulture) + "s/" +
-                                 duration.ToString(CultureInfo.InvariantCulture) + "s.");
-
-                    if (e.SaveReason == UserDataSaveReason.PlaybackStart
-                        && config.EnableNowPlaying
-                        && !state.NowPlayingReported)
-                    {
-                        state.NowPlayingReported = true;
-                        fireNowPlaying = true;
-                    }
-
-                    if (!state.Scrobbled && config.EnableScrobbling)
-                    {
-                        bool reached;
-                        if (e.SaveReason == UserDataSaveReason.PlaybackFinished)
-                        {
-                            reached = ReachedStopThreshold(state, config);
-                        }
-                        else
-                        {
-                            reached = ReachedProgressThreshold(state, config);
-                        }
-
-                        if (reached)
-                        {
-                            state.Scrobbled = true;
-                            fireScrobble = true;
-                        }
-                    }
-                }
-
-                if (fireNowPlaying)
-                {
-                    var artist = state.Artist;
-                    var track = state.TrackName;
-                    var album = state.Album;
-                    _ = Task.Run(() => ReportNowPlayingAsync(artist, track, album, duration));
-                }
-
-                if (fireScrobble)
-                {
-                    FireScrobble(state);
-                }
-
-                PruneIfNeeded(DateTime.UtcNow);
-            }
-            catch (Exception ex)
-            {
-                _logger.ErrorException(LogPrefix + "UserDataSaved handling failed.", ex);
-            }
-        }
-
-
-        /// <summary>
-        /// 轮询当前会话的播放状态，作为事件缺失时的兜底路径。
-        /// 只处理音频，进度达到阈值时提交 scrobble。
-        /// </summary>
         private void PollSessions()
         {
             try
@@ -668,6 +443,7 @@ namespace Emby.Plugins.Lastfm.Playback
             }
         }
 
+
         private static string FirstNonEmpty(params string[] values)
         {
             if (values == null)
@@ -686,6 +462,141 @@ namespace Emby.Plugins.Lastfm.Playback
             return null;
         }
 
+
+        /// <summary>
+        /// 字形决定（按艺术家固化）：
+        /// 1) 首次遇到该艺术家：先看繁体（艺术家+专辑）有没有封面；
+        /// 2) 没有则看简体（艺术家+专辑）有没有封面；
+        /// 3) 有封面的那一套整组采用——艺术家名、专辑名、曲名全用它，并缓存；
+        /// 4) 都没有封面则仍用繁体。
+        /// </summary>
+        private async Task<ArtistScriptDecision> ResolveDecisionAsync(
+            string libraryArtist,
+            ResolvedArtist resolved,
+            string album,
+            CancellationToken cancellationToken)
+        {
+            var fallback = new ArtistScriptDecision
+            {
+                Script = "t",
+                ArtistName = resolved != null ? resolved.Name : libraryArtist
+            };
+
+            if (resolved == null || !resolved.HasHan)
+            {
+                return fallback;
+            }
+
+            var key = string.IsNullOrWhiteSpace(libraryArtist) ? resolved.Name : libraryArtist.Trim();
+
+            lock (_scriptLock)
+            {
+                ArtistScriptDecision cached;
+                if (_artistScript.TryGetValue(key, out cached) && cached != null)
+                {
+                    return cached;
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(album) || !ChineseConverter.HasHan(album))
+            {
+                return fallback;
+            }
+
+            var traditionalArtist = resolved.Name;
+            var traditionalAlbum = ChineseConverter.ToTraditional(album);
+            var traditionalInfo = await _client.GetAlbumInfoAsync(traditionalArtist, traditionalAlbum, cancellationToken).ConfigureAwait(false);
+
+            ArtistScriptDecision decision;
+
+            if (HasImage(traditionalInfo))
+            {
+                decision = new ArtistScriptDecision { Script = "t", ArtistName = traditionalArtist };
+            }
+            else
+            {
+                var simplifiedArtist = ChineseConverter.ToSimplified(traditionalArtist);
+                var simplifiedAlbum = ChineseConverter.ToSimplified(album);
+                var simplifiedInfo = await _client.GetAlbumInfoAsync(simplifiedArtist, simplifiedAlbum, cancellationToken).ConfigureAwait(false);
+
+                decision = HasImage(simplifiedInfo)
+                    ? new ArtistScriptDecision { Script = "s", ArtistName = simplifiedArtist }
+                    : new ArtistScriptDecision { Script = "t", ArtistName = traditionalArtist };
+            }
+
+            lock (_scriptLock)
+            {
+                _artistScript[key] = decision;
+                SaveScriptCache();
+            }
+
+            _logger.Info(LogPrefix + "Script decided for artist '" + key + "': " +
+                         (decision.Script == "s" ? "简体" : "繁体") +
+                         " (submit as '" + decision.ArtistName + "', album sample='" + album + "').");
+
+            return decision;
+        }
+
+        private static bool HasImage(LastfmAlbumInfo info)
+        {
+            return info != null && info.image != null && info.image.Any(i => !string.IsNullOrWhiteSpace(i.text));
+        }
+
+        private void LoadScriptCache()
+        {
+            try
+            {
+                if (!File.Exists(_scriptCachePath))
+                {
+                    return;
+                }
+
+                var json = File.ReadAllText(_scriptCachePath);
+                var loaded = _jsonSerializer.DeserializeFromString<Dictionary<string, ArtistScriptDecision>>(json);
+                if (loaded == null)
+                {
+                    return;
+                }
+
+                lock (_scriptLock)
+                {
+                    foreach (var pair in loaded)
+                    {
+                        if (pair.Value != null)
+                        {
+                            _artistScript[pair.Key] = pair.Value;
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.ErrorException(LogPrefix + "Failed to load artist script cache.", ex);
+            }
+        }
+
+        private void SaveScriptCache()
+        {
+            try
+            {
+                File.WriteAllText(_scriptCachePath, _jsonSerializer.SerializeToString(_artistScript));
+            }
+            catch (Exception ex)
+            {
+                _logger.ErrorException(LogPrefix + "Failed to save artist script cache.", ex);
+            }
+        }
+
+        private static string ApplyScript(string text, string script)
+        {
+            if (string.IsNullOrEmpty(text) || !ChineseConverter.HasHan(text))
+            {
+                return text;
+            }
+
+            return script == "s" ? ChineseConverter.ToSimplified(text) : ChineseConverter.ToTraditional(text);
+        }
+
         private async Task ReportNowPlayingAsync(string artist, string track, string album, int durationSeconds)
         {
             try
@@ -702,13 +613,15 @@ namespace Emby.Plugins.Lastfm.Playback
                     return;
                 }
 
-                var finalTrack = AdaptText(track, resolved);
-                var finalAlbum = await ResolveAlbumAsync(album, resolved, CancellationToken.None).ConfigureAwait(false);
-                var ok = await _client.UpdateNowPlayingAsync(resolved.Name, finalTrack, finalAlbum, durationSeconds, CancellationToken.None).ConfigureAwait(false);
+                var decision = await ResolveDecisionAsync(artist, resolved, album, CancellationToken.None).ConfigureAwait(false);
+                var finalArtist = decision.ArtistName;
+                var finalTrack = ApplyScript(track, decision.Script);
+                var finalAlbum = ApplyScript(album, decision.Script);
+                var ok = await _client.UpdateNowPlayingAsync(finalArtist, finalTrack, finalAlbum, durationSeconds, CancellationToken.None).ConfigureAwait(false);
                 if (ok)
                 {
                     _logger.Info(
-                        LogPrefix + "Now playing reported: artist='" + resolved.Name + "' (library: '" + (artist ?? string.Empty) +
+                        LogPrefix + "Now playing reported: artist='" + finalArtist + "' (library: '" + (artist ?? string.Empty) +
                         "', listeners: " + resolved.Listeners.ToString(CultureInfo.InvariantCulture) + "), track='" + finalTrack +
                         "', album='" + (finalAlbum ?? string.Empty) + "', duration=" + durationSeconds.ToString(CultureInfo.InvariantCulture) + "s.");
                 }
@@ -758,13 +671,15 @@ namespace Emby.Plugins.Lastfm.Playback
                     return;
                 }
 
-                var finalTrack = AdaptText(track, resolved);
-                var finalAlbum = await ResolveAlbumAsync(album, resolved, CancellationToken.None).ConfigureAwait(false);
-                var ok = await _client.ScrobbleAsync(resolved.Name, finalTrack, finalAlbum, timestamp, durationSeconds, CancellationToken.None).ConfigureAwait(false);
+                var decision = await ResolveDecisionAsync(artist, resolved, album, CancellationToken.None).ConfigureAwait(false);
+                var finalArtist = decision.ArtistName;
+                var finalTrack = ApplyScript(track, decision.Script);
+                var finalAlbum = ApplyScript(album, decision.Script);
+                var ok = await _client.ScrobbleAsync(finalArtist, finalTrack, finalAlbum, timestamp, durationSeconds, CancellationToken.None).ConfigureAwait(false);
                 if (ok)
                 {
                     _logger.Info(
-                        LogPrefix + "Scrobbled: artist='" + resolved.Name + "' (library: '" + (artist ?? string.Empty) +
+                        LogPrefix + "Scrobbled: artist='" + finalArtist + "' (library: '" + (artist ?? string.Empty) +
                         "', listeners: " + resolved.Listeners.ToString(CultureInfo.InvariantCulture) + "), track='" + finalTrack +
                         "', album='" + (finalAlbum ?? string.Empty) + "', duration=" + durationSeconds.ToString(CultureInfo.InvariantCulture) +
                         "s, timestamp=" + timestamp.ToString(CultureInfo.InvariantCulture) + ".");
@@ -893,5 +808,15 @@ namespace Emby.Plugins.Lastfm.Playback
             public string Album;
             public string Artist;
         }
+    }
+
+    /// <summary>
+    /// 某位艺术家最终采用的字形与提交名：Script="t" 繁体 / "s" 简体。
+    /// </summary>
+    public sealed class ArtistScriptDecision
+    {
+        public string Script { get; set; }
+
+        public string ArtistName { get; set; }
     }
 }
