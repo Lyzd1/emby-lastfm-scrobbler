@@ -1,0 +1,7 @@
+bin/
+obj/
+refs/
+.nuget/
+SPEC*.md
+*.user
+.vs/
