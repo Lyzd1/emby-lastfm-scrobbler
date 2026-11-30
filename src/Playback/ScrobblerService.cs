@@ -69,11 +69,13 @@ namespace Emby.Plugins.Lastfm.Playback
             _resolver = resolver;
             _configuration = configuration;
 
-            // 唯一数据源：直接读 Emby 的播放状态（ISessionManager.Sessions）。
-            // 不再订阅 PlaybackStart/Progress/Stopped 与 UserDataSaved —— 多条路径会导致重复上报。
-            _logger.Info(LogPrefix + "Playback source: Emby session polling (every 10s).");
+            // Emby 原生播放事件（实测可触发：PlaybackStart/Progress/Stopped）。
+            // 单一路径 + 统一状态键，避免重复上报；不再使用定时轮询。
+            _sessionManager.PlaybackStart += OnPlaybackStart;
+            _sessionManager.PlaybackProgress += OnPlaybackProgress;
+            _sessionManager.PlaybackStopped += OnPlaybackStopped;
 
-            _pollTimer = new Timer(_ => PollSessions(), null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10));
+            _logger.Info(LogPrefix + "Playback source: Emby session events (PlaybackStart/Progress/Stopped).");
         }
 
         private void OnPlaybackStart(object sender, PlaybackProgressEventArgs e)
@@ -185,11 +187,7 @@ namespace Emby.Plugins.Lastfm.Playback
                         state.StartedAtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - (long)state.PositionSeconds;
                     }
 
-                    if (config != null && config.EnableScrobbling && !state.Scrobbled && ReachedProgressThreshold(state, config))
-                    {
-                        state.Scrobbled = true;
-                        shouldScrobble = true;
-                    }
+                    // 进度事件只更新位置，不提交记录；是否「听完」由 PlaybackStopped 判定。
                 }
 
                 if (shouldScrobble)
@@ -839,7 +837,9 @@ namespace Emby.Plugins.Lastfm.Playback
             }
 
             _disposed = true;
-            // 事件订阅已移除，这里只清理轮询与状态。
+            _sessionManager.PlaybackStart -= OnPlaybackStart;
+            _sessionManager.PlaybackProgress -= OnPlaybackProgress;
+            _sessionManager.PlaybackStopped -= OnPlaybackStopped;
             if (_pollTimer != null)
             {
                 _pollTimer.Dispose();
