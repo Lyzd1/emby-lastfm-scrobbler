@@ -216,6 +216,17 @@ namespace Emby.Plugins.Lastfm.Playback
                 var itemId = item.Id.ToString("N", CultureInfo.InvariantCulture);
                 var pauseFlagPresent = TryGetPausedFlag(e, out var paused);
 
+                // 进入处理前先判断状态是否已存在：长暂停超过 PendingTimeoutMinutes 后
+                // 状态会被 SweepPendingTimeouts 清理，此时 Feishin 的 Unpause 进度事件
+                // 需要在下面重新上报一次 now playing。
+                bool stateExisted = _states.TryGetValue(key, out _);
+
+                bool resumeReportNowPlaying = false;
+                string resumeArtist = null;
+                string resumeTrack = null;
+                string resumeAlbum = null;
+                int resumeDuration = 0;
+
                 var state = _states.GetOrAdd(key, _ => new PlaybackState());
                 lock (state)
                 {
@@ -257,8 +268,48 @@ namespace Emby.Plugins.Lastfm.Playback
                         state.StartedAtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - (long)state.PositionSeconds;
                     }
 
+                    // 取消暂停且进入时没有活着的状态（已被超时清理或本来就没有）：
+                    // 认为是一次「长暂停后的恢复播放」，重新上报 now playing。
+                    // stateExisted == true 时即使 NowPlayingReported 已为 false 也走原有流程，
+                    // 只有在恢复且状态为新建的情况下才重推，避免正常暂停恢复重复上报。
+                    if (pauseFlagPresent && !paused && !stateExisted)
+                    {
+                        state.NowPlayingReported = false;
+                        state.NowPlayingReported = true;
+                        state.StartedAtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - (long)state.PositionSeconds;
+
+                        resumeReportNowPlaying = true;
+                        resumeArtist = state.Artist;
+                        resumeTrack = state.TrackName;
+                        resumeAlbum = state.Album;
+                        resumeDuration = state.DurationSeconds;
+                    }
+
                     // 进度事件只更新位置（含暂停/恢复标记），不提交记录；
                     // 是否「听完」由 PlaybackStopped 或下一首 PlaybackStart 判定。
+                }
+
+                if (resumeReportNowPlaying)
+                {
+                    var config = _configuration();
+                    if (config != null && config.EnableNowPlaying)
+                    {
+                        var logTrack = resumeTrack;
+                        var logPosition = position;
+                        _ = Task.Run(async () =>
+                        {
+                            try
+                            {
+                                await ReportNowPlayingAsync(resumeArtist, resumeTrack, resumeAlbum, resumeDuration).ConfigureAwait(false);
+                                _logger.Info(LogPrefix + "Now playing re-reported after long pause: track='" + (logTrack ?? string.Empty) +
+                                             "', position=" + logPosition.ToString("0.###", CultureInfo.InvariantCulture) + "s.");
+                            }
+                            catch (Exception ex)
+                            {
+                                _logger.ErrorException(LogPrefix + "Failed to re-report now playing after long pause.", ex);
+                            }
+                        });
+                    }
                 }
 
                 RegisterPlaySession(state, e.PlaySessionId);
