@@ -14,7 +14,7 @@ namespace Emby.Plugins.Lastfm.Options
     {
         public override string EditorTitle => "Last.fm 记录";
 
-        public override string EditorDescription => "播放时向 Last.fm 上报「正在听」，听完后提交记录；中文歌手自动使用繁体条目。";
+        public override string EditorDescription => "v3.0 极简模式：别名表 → 字形决策 → 提交。";
 
         /// <summary>
         /// 只读字段也要出现在表单里：Getter-only 属性会被 TypeDescriptor 标为
@@ -28,19 +28,14 @@ namespace Emby.Plugins.Lastfm.Options
         }
 
         /// <summary>
-        /// 只读展示：待补交记录数量与最近 5 条。没有 setter，保存时不会被改写。
+        /// 只读模式提示：没有 setter，保存时不会被改写。
         /// </summary>
-        [DisplayName("待补交记录")]
-        [Description("提交失败后已存盘、等待自动补交的记录（最近 5 条）。只读展示，重启后仍会保留。")]
-        [EditMultiline(7)]
-        public string PendingScrobblesPreview
-        {
-            get
-            {
-                var plugin = Plugin.Instance;
-                return plugin != null ? plugin.GetPendingScrobblesPreview() : "待补交记录：0 条";
-            }
-        }
+        [DisplayName("模式说明（只读）")]
+        [Description("当前版本的匹配规则说明，不可编辑。")]
+        [EditMultiline(4)]
+        public string ModeNotice =>
+            "Last.fm 读接口需 Pro（2026-12-01 起），当前为极简模式 v3.0：中文统一按繁体提交，" +
+            "非中文原样；不再做听众择优与封面验证。Pro 恢复后可回退 v2.0.0-cover。";
 
         [DisplayName("API Key")]
         [Description("Last.fm 应用的 API Key。")]
@@ -86,13 +81,8 @@ namespace Emby.Plugins.Lastfm.Options
         public int PendingTimeoutMinutes { get; set; } = 10;
 
         [DisplayName("艺术家别名表")]
-        [Description("每行一条「库内名=Last.fm 名」，例如 优里=Yuuri。手工行优先级最高；仅 MusicBrainz 成功的解析结果会自动追加到这里（含纯繁简规范化结果）。")]
+        [Description("每行一条「库内名=提交名」，例如 藤井风=Fujii Kaze。命中则用提交名，未命中用库内原名；之后按最终名的字形决定：含假名或非中文原样，含汉字则艺术家、专辑、曲名全部转繁体。")]
         [EditMultiline(8)]
         public string ArtistAliases { get; set; } = string.Empty;
-
-        [DisplayName("临时别名表")]
-        [Description("MusicBrainz 不可用（3 次重试失败）时自动写入的兜底解析结果，每行「库内名=提交名 | yyyy-MM-dd HH:mm」。7 小时后自动失效并重新请求 MusicBrainz；不需要的行可整行删除。临时结论永远不会写入上方别名表。")]
-        [EditMultiline(6)]
-        public string TempAliases { get; set; } = string.Empty;
     }
 }

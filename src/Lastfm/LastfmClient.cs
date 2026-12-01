@@ -39,48 +39,6 @@ namespace Emby.Plugins.Lastfm.Lastfm
             _configuration = configuration;
         }
 
-        public async Task<LastfmArtistInfo> GetArtistInfoAsync(string artist, CancellationToken cancellationToken, bool autocorrect = true)
-        {
-            var parameters = new Dictionary<string, string>(StringComparer.Ordinal)
-            {
-                ["artist"] = artist,
-                ["autocorrect"] = autocorrect ? "1" : "0"
-            };
-
-            var response = await SendReadAsync("artist.getinfo", parameters, cancellationToken).ConfigureAwait(false);
-            return response?.artist;
-        }
-
-        public async Task<LastfmAlbumInfo> GetAlbumInfoAsync(string artist, string album, CancellationToken cancellationToken)
-        {
-            if (string.IsNullOrWhiteSpace(artist) || string.IsNullOrWhiteSpace(album))
-            {
-                return null;
-            }
-
-            var parameters = new Dictionary<string, string>(StringComparer.Ordinal)
-            {
-                ["artist"] = artist,
-                ["album"] = album
-            };
-
-            var response = await SendReadAsync("album.getinfo", parameters, cancellationToken).ConfigureAwait(false);
-            return response?.album;
-        }
-
-        public async Task<LastfmArtistSearchItem[]> SearchArtistsAsync(string artist, int limit, CancellationToken cancellationToken)
-        {
-            var parameters = new Dictionary<string, string>(StringComparer.Ordinal)
-            {
-                ["artist"] = artist,
-                ["limit"] = limit.ToString(CultureInfo.InvariantCulture)
-            };
-
-            var response = await SendReadAsync("artist.search", parameters, cancellationToken).ConfigureAwait(false);
-            var matches = response?.results?.artistmatches?.artist;
-            return matches ?? Array.Empty<LastfmArtistSearchItem>();
-        }
-
         public Task<bool> UpdateNowPlayingAsync(string artist, string track, string album, int durationSeconds, CancellationToken cancellationToken)
         {
             var parameters = new Dictionary<string, string>(StringComparer.Ordinal)
@@ -122,70 +80,6 @@ namespace Emby.Plugins.Lastfm.Lastfm
             }
 
             return SendWriteAsync("track.scrobble", parameters, cancellationToken);
-        }
-
-        private async Task<LastfmApiResponse> SendReadAsync(string method, IDictionary<string, string> parameters, CancellationToken cancellationToken)
-        {
-            var config = _configuration();
-            if (config == null || string.IsNullOrWhiteSpace(config.ApiKey))
-            {
-                _logger.Error(LogPrefix + "Last.fm API key is not configured; skipping " + method + ".");
-                return null;
-            }
-
-            var query = new List<KeyValuePair<string, string>>
-            {
-                new KeyValuePair<string, string>("method", method),
-                new KeyValuePair<string, string>("api_key", config.ApiKey),
-                new KeyValuePair<string, string>("format", "json")
-            };
-            query.AddRange(parameters.Select(p => new KeyValuePair<string, string>(p.Key, p.Value)));
-
-            var url = ApiBaseUrl + "?" + string.Join("&", query.Select(p => Uri.EscapeDataString(p.Key) + "=" + Uri.EscapeDataString(p.Value ?? string.Empty)));
-
-            var options = new HttpRequestOptions
-            {
-                Url = url,
-                TimeoutMs = TimeoutMs,
-                CancellationToken = cancellationToken,
-                EnableHttpCompression = true,
-                LogErrors = false,
-                LogRequest = false
-            };
-
-            for (var attempt = 1; attempt <= MaxAttempts; attempt++)
-            {
-                try
-                {
-                    using (var response = await _httpClient.SendAsync(options, "GET").ConfigureAwait(false))
-                    {
-                        var body = await ReadBodyAsync(response).ConfigureAwait(false);
-                        // API 层错误（返回 error 字段）不重试，直接返回 null。
-                        return InterpretResponse(response, body, method);
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    _logger.Debug(LogPrefix + method + " was cancelled.");
-                    return null;
-                }
-                catch (Exception ex)
-                {
-                    if (attempt >= MaxAttempts || cancellationToken.IsCancellationRequested)
-                    {
-                        _logger.ErrorException(LogPrefix + "Last.fm request '" + method + "' failed after " +
-                                               attempt.ToString(CultureInfo.InvariantCulture) + " attempt(s).", ex);
-                        return null;
-                    }
-
-                    _logger.Info(LogPrefix + "Last.fm request '" + method + "' attempt " +
-                                 attempt.ToString(CultureInfo.InvariantCulture) + " failed (" + ex.Message +
-                                 "); retrying in " + BackoffReadMs(attempt).ToString(CultureInfo.InvariantCulture) + "ms.");
-                    await Task.Delay(BackoffReadMs(attempt), cancellationToken).ConfigureAwait(false);
-                }
-            }
-
-            return null;
         }
 
         private async Task<bool> SendWriteAsync(string method, IDictionary<string, string> parameters, CancellationToken cancellationToken)
@@ -262,12 +156,6 @@ namespace Emby.Plugins.Lastfm.Lastfm
             }
 
             return false;
-        }
-
-        /// <summary>读接口（getinfo/search）的退避：1s、2s。</summary>
-        private static int BackoffReadMs(int attempt)
-        {
-            return attempt <= 1 ? 1000 : 2000;
         }
 
         /// <summary>

@@ -77,7 +77,6 @@ namespace Emby.Plugins.Lastfm.Options
                 configuration.ScrobblePercent = _options.ScrobblePercent;
                 configuration.PendingTimeoutMinutes = _options.PendingTimeoutMinutes;
                 configuration.ArtistAliases = _options.ArtistAliases;
-                configuration.TempAliases = _options.TempAliases;
 
                 plugin.UpdateConfiguration(configuration);
             }
@@ -134,10 +133,6 @@ namespace Emby.Plugins.Lastfm.Options
         private static LastfmOptions BuildOptions()
         {
             var plugin = Plugin.Instance;
-
-            // 展示前先清掉临时别名表里的过期行，配置页不会残留失效条目。
-            plugin?.PruneTempAliases();
-
             var configuration = plugin != null ? plugin.ConfigurationInternal : null;
             var options = new LastfmOptions();
 
@@ -158,8 +153,6 @@ namespace Emby.Plugins.Lastfm.Options
 
                 // 空字符串就是用户的最终选择（例如清空后做对照实验），不得回填默认值。
                 options.ArtistAliases = configuration.ArtistAliases ?? string.Empty;
-
-                options.TempAliases = configuration.TempAliases ?? string.Empty;
             }
 
             return options;

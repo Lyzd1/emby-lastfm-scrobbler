@@ -30,13 +30,8 @@ namespace Emby.Plugins.Lastfm
 
         /// <summary>
         /// Multi-line alias table, "<c>library artist=Last.fm artist</c>" per line.
+        /// 命中则用提交名，未命中用库内原名；之后按最终名的字形决定简繁。
         /// </summary>
         public string ArtistAliases { get; set; } = string.Empty;
-
-        /// <summary>
-        /// 临时别名表：当次 MusicBrainz 不可用时的兜底结论，每行
-        /// "<库内名>=<提交名> | <yyyy-MM-dd HH:mm 过期时间(本地时间)>"
-        /// </summary>
-        public string TempAliases { get; set; } = string.Empty;
     }
 }

@@ -3,19 +3,15 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using Emby.Plugins.Lastfm.Lastfm;
 using MediaBrowser.Controller.Entities.Audio;
 using MediaBrowser.Common.Configuration;
-using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Session;
-using System.Linq;
-using System.Reflection;
-using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Logging;
-using MediaBrowser.Model.Serialization;
 
 namespace Emby.Plugins.Lastfm.Playback
 {
@@ -46,18 +42,9 @@ namespace Emby.Plugins.Lastfm.Playback
         private readonly ISessionManager _sessionManager;
         private readonly IUserDataManager _userDataManager;
         private readonly LastfmClient _client;
-        private readonly ArtistResolver _resolver;
         private readonly Func<PluginConfiguration> _configuration;
-        private readonly Func<string, string, string, string, bool> _onAliasConfirmed;
-        private readonly ILibraryManager _libraryManager;
         private readonly PendingScrobbleStore _pendingStore;
         private readonly SemaphoreSlim _flushGate = new SemaphoreSlim(1, 1);
-
-        private readonly IJsonSerializer _jsonSerializer;
-        private readonly string _scriptCachePath;
-        private readonly Dictionary<string, ArtistScriptDecision> _artistScript =
-            new Dictionary<string, ArtistScriptDecision>(StringComparer.Ordinal);
-        private readonly object _scriptLock = new object();
 
         // 主索引：sessionId|itemId（保持原有键格式）。
         private readonly ConcurrentDictionary<string, PlaybackState> _states =
@@ -79,26 +66,19 @@ namespace Emby.Plugins.Lastfm.Playback
             ISessionManager sessionManager,
             IUserDataManager userDataManager,
             LastfmClient client,
-            ArtistResolver resolver,
             Func<PluginConfiguration> configuration,
             IApplicationPaths applicationPaths,
-            IJsonSerializer jsonSerializer,
-            ILibraryManager libraryManager,
-            PendingScrobbleStore pendingStore,
-            Func<string, string, string, string, bool> onAliasConfirmed = null)
+            PendingScrobbleStore pendingStore)
         {
-            _jsonSerializer = jsonSerializer;
-            _scriptCachePath = Path.Combine(applicationPaths.PluginConfigurationsPath, "EmbyLastfmArtistScript.json");
-            LoadScriptCache();
             _logger = logger;
             _sessionManager = sessionManager;
             _userDataManager = userDataManager;
             _client = client;
-            _resolver = resolver;
             _configuration = configuration;
-            _onAliasConfirmed = onAliasConfirmed;
-            _libraryManager = libraryManager;
             _pendingStore = pendingStore;
+
+            // v3.0 起不再使用旧的字形/候选缓存：启动时若存在直接删除。
+            DeleteLegacyScriptCache(applicationPaths);
 
             // Emby 原生播放事件（实测可触发：PlaybackStart/Progress/Stopped）。
             // 单一路径 + 统一状态键，避免重复上报；不再使用定时轮询。
@@ -147,7 +127,6 @@ namespace Emby.Plugins.Lastfm.Playback
                 string artist;
                 string track;
                 string album;
-                string mbid;
                 int durationSeconds;
                 lock (state)
                 {
@@ -184,11 +163,6 @@ namespace Emby.Plugins.Lastfm.Playback
                     state.TrackName = item.Name;
                     state.Album = item.Album;
                     state.Artist = GetArtist(item);
-                    var itemMbid = GetMusicBrainzArtistId(item);
-                    if (itemMbid != null)
-                    {
-                        state.MusicBrainzArtistId = itemMbid;
-                    }
 
                     state.LastUpdateUtc = now;
                     if (state.StartedAtUnix == 0)
@@ -205,7 +179,6 @@ namespace Emby.Plugins.Lastfm.Playback
                     artist = state.Artist;
                     track = state.TrackName;
                     album = state.Album;
-                    mbid = state.MusicBrainzArtistId;
                     durationSeconds = state.DurationSeconds;
                 }
 
@@ -213,7 +186,7 @@ namespace Emby.Plugins.Lastfm.Playback
 
                 if (reportNowPlaying)
                 {
-                    _ = Task.Run(() => ReportNowPlayingAsync(artist, track, album, durationSeconds, mbid));
+                    _ = Task.Run(() => ReportNowPlayingAsync(artist, track, album, durationSeconds));
                 }
 
                 PruneIfNeeded(now);
@@ -274,12 +247,6 @@ namespace Emby.Plugins.Lastfm.Playback
                     if (string.IsNullOrWhiteSpace(state.Artist))
                     {
                         state.Artist = GetArtist(item);
-                    }
-
-                    var itemMbid = GetMusicBrainzArtistId(item);
-                    if (itemMbid != null)
-                    {
-                        state.MusicBrainzArtistId = itemMbid;
                     }
 
                     if (pauseFlagPresent)
@@ -410,12 +377,6 @@ namespace Emby.Plugins.Lastfm.Playback
                         if (string.IsNullOrWhiteSpace(state.Artist))
                         {
                             state.Artist = GetArtist(item);
-                        }
-
-                        var itemMbid = GetMusicBrainzArtistId(item);
-                        if (itemMbid != null)
-                        {
-                            state.MusicBrainzArtistId = itemMbid;
                         }
                     }
 
@@ -661,409 +622,38 @@ namespace Emby.Plugins.Lastfm.Playback
         }
 
         /// <summary>
-        /// 专辑名与曲名跟随艺术家字形：繁体艺术家→转繁体，简体艺术家→转简体；
-        /// 艺术家名不含汉字（如 Yuuri / IU）时原样返回。
+        /// v3.0 唯一流程：别名表 → 字形决策 → 三个最终字段。
         /// </summary>
-        private void PollSessions()
+        private ArtistNamePolicy.ResolvedNames ResolveNames(string artist, string album, string track)
+        {
+            var aliases = ArtistNamePolicy.ParseAliases(_configuration()?.ArtistAliases);
+            return ArtistNamePolicy.Resolve(artist, album, track, aliases);
+        }
+
+        /// <summary>v3.0 不再使用旧的字形/候选缓存：启动时若存在直接删除，绝不抛出。</summary>
+        private void DeleteLegacyScriptCache(IApplicationPaths applicationPaths)
         {
             try
             {
-                if (_disposed)
+                if (applicationPaths == null || string.IsNullOrWhiteSpace(applicationPaths.PluginConfigurationsPath))
                 {
                     return;
                 }
 
-                var config = _configuration();
-                var sessions = _sessionManager?.Sessions;
-                if (config == null || sessions == null)
+                var path = Path.Combine(applicationPaths.PluginConfigurationsPath, "EmbyLastfmArtistScript.json");
+                if (File.Exists(path))
                 {
-                    return;
-                }
-
-                var active = new HashSet<string>(StringComparer.Ordinal);
-
-                foreach (var session in sessions)
-                {
-                    var dto = session?.NowPlayingItem;
-                    if (dto == null || !string.Equals(dto.MediaType, "Audio", StringComparison.OrdinalIgnoreCase))
-                    {
-                        continue;
-                    }
-
-                    var key = (session.Id ?? "-") + "|" + (dto.Id ?? "-");
-                    active.Add(key);
-
-                    var position = ToSeconds(session.PlayState != null ? session.PlayState.PositionTicks ?? 0 : 0);
-                    var duration = (int)Math.Round((dto.RunTimeTicks ?? 0) / (double)TicksPerSecond);
-                    var artist = FirstNonEmpty(dto.AlbumArtist, dto.Artists != null && dto.Artists.Length > 0 ? dto.Artists[0] : null);
-
-                    var state = _states.GetOrAdd(key, _ => new PlaybackState());
-                    bool fireNowPlaying = false;
-                    bool fireScrobble = false;
-
-                    lock (state)
-                    {
-                        // 同一首歌从头重播：位置明显回退时重置上报状态，允许再记一次。
-                        if (state.PositionSeconds > 10 && position < 10)
-                        {
-                            state.Scrobbled = false;
-                            state.NowPlayingReported = false;
-                            state.StartedAtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                        }
-
-                        state.LastUpdateUtc = DateTime.UtcNow;
-                        state.PositionSeconds = position;
-                        state.DurationSeconds = duration;
-                        state.Artist = artist;
-                        state.TrackName = dto.Name;
-                        state.Album = dto.Album;
-                        if (state.StartedAtUnix <= 0)
-                        {
-                            state.StartedAtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                        }
-
-                        if (config.EnableNowPlaying && !state.NowPlayingReported)
-                        {
-                            state.NowPlayingReported = true;
-                            fireNowPlaying = true;
-                            _logger.Info(LogPrefix + "Poll detected playback start: item='" + (dto.Name ?? string.Empty) +
-                                         "', artist='" + (artist ?? string.Empty) + "', position=" +
-                                         position.ToString("0", CultureInfo.InvariantCulture) + "s/" + duration.ToString(CultureInfo.InvariantCulture) + "s.");
-                        }
-
-                        // 只在播放结束（会话不再上报该曲目）时记录；
-                        // 播到一半暂停/切走不落记录，符合“听完一首才算”的预期。
-                    }
-
-                    if (fireNowPlaying)
-                    {
-                        var a = state.Artist;
-                        var t = state.TrackName;
-                        var al = state.Album;
-                        var mb = state.MusicBrainzArtistId;
-                        _ = Task.Run(() => ReportNowPlayingAsync(a, t, al, duration, mb));
-                    }
-
-                    if (fireScrobble)
-                    {
-                        FireScrobble(state);
-                    }
-                }
-
-                // 播放结束（会话不再上报该曲目）：用最后上报的位置判断是否 scrobble。
-                foreach (var pair in _states)
-                {
-                    if (active.Contains(pair.Key))
-                    {
-                        continue;
-                    }
-
-                    var state = pair.Value;
-                    if (state.LastUpdateUtc < DateTime.UtcNow.AddMinutes(-10))
-                    {
-                        continue;
-                    }
-
-                    var fire = false;
-                    lock (state)
-                    {
-                        if (!state.Scrobbled && state.StartedAtUnix > 0 && config.EnableScrobbling && ReachedStopThreshold(state, config))
-                        {
-                            state.Scrobbled = true;
-                            fire = true;
-                        }
-                    }
-
-                    if (fire)
-                    {
-                        FireScrobble(state);
-                    }
-                }
-
-                PruneIfNeeded(DateTime.UtcNow);
-            }
-            catch (Exception ex)
-            {
-                _logger.ErrorException(LogPrefix + "Session polling failed.", ex);
-            }
-        }
-
-
-        private static string FirstNonEmpty(params string[] values)
-        {
-            if (values == null)
-            {
-                return null;
-            }
-
-            foreach (var value in values)
-            {
-                if (!string.IsNullOrWhiteSpace(value))
-                {
-                    return value;
-                }
-            }
-
-            return null;
-        }
-
-
-        /// <summary>
-        /// 字形决定（按艺术家固化）：
-        /// 0) 艺术家名不含汉字、或含假名 → 原样提交，不做简繁转换；
-        /// 1) 强制字形表最高优先级；
-        /// 2) 按候选链（Order 后的 Alternatives）逐个用「候选名 + 对应字形专辑」探测封面，
-        ///    命中即锁定该候选的艺术家名与字形，并缓存；
-        /// 3) 所有候选都没有封面 → 默认繁体。
-        /// 拉丁艺术家完全不会走到简繁转换/专辑探测。
-        /// </summary>
-        private async Task<ArtistScriptDecision> ResolveDecisionAsync(
-            string libraryArtist,
-            ResolvedArtist resolved,
-            string album,
-            CancellationToken cancellationToken)
-        {
-            var fallback = new ArtistScriptDecision
-            {
-                // "n" = 不转换：艺术家无汉字（日文/拉丁等）时不应套用中文简繁表，
-                // 否则日文新字体（遥）会被转成旧字体（遙），落到 Last.fm 上没有封面的空词条。
-                Script = "n",
-                ArtistName = resolved != null ? resolved.Name : libraryArtist,
-                Reason = "passthrough"
-            };
-
-            if (resolved == null || !resolved.HasHan)
-            {
-                return fallback;
-            }
-
-            if (ChineseConverter.HasKana(resolved.Name))
-            {
-                return fallback;
-            }
-
-            var key = string.IsNullOrWhiteSpace(libraryArtist) ? resolved.Name : libraryArtist.Trim();
-
-            lock (_scriptLock)
-            {
-                ArtistScriptDecision cached;
-                if (_artistScript.TryGetValue(key, out cached) && cached != null)
-                {
-                    // 旧缓存里的艺术家名可能和字形不一致（如艺术家繁体、专辑简体），统一到同一字形。
-                    var alignedCached = AlignArtistName(cached, resolved.Name, resolved.Alternatives);
-                    NotifyScriptDecided(key, resolved.Name, alignedCached, resolved.AllowPermanentAlias);
-                    return alignedCached;
-                }
-            }
-
-            var choice = await ArtistScriptPlanner.PlanAsync(
-                resolved.Name,
-                album,
-                resolved.Alternatives,
-                resolved.HighConfidence,
-                (artist, albumForm) => HasAlbumCoverAsync(artist, albumForm, cancellationToken)).ConfigureAwait(false);
-
-            var decision = new ArtistScriptDecision
-            {
-                Script = choice.Script,
-                ArtistName = choice.ArtistName,
-                Reason = choice.Reason
-            };
-
-            decision = AlignArtistName(decision, resolved.Name, resolved.Alternatives);
-            NotifyScriptDecided(key, resolved.Name, decision, resolved.AllowPermanentAlias);
-
-            lock (_scriptLock)
-            {
-                _artistScript[key] = decision;
-                SaveScriptCache();
-            }
-
-            var source = choice.CandidateIndex >= 0
-                ? "candidate[" + choice.CandidateIndex.ToString(CultureInfo.InvariantCulture) + "]"
-                : "default";
-            _logger.Info(LogPrefix + "Script decided for '" + key + "': " +
-                         ArtistScriptPlanner.ScriptLabel(decision.Script) +
-                         " (submit artist='" + decision.ArtistName + "', album sample='" + (album ?? string.Empty) +
-                         "', source=" + source + ").");
-
-            return decision;
-        }
-
-        /// <summary>探测专辑封面；Last.fm 调用失败由客户端吞掉并返回 null，等同无封面。</summary>
-        private async Task<bool> HasAlbumCoverAsync(string artist, string albumForm, CancellationToken cancellationToken)
-        {
-            var info = await _client.GetAlbumInfoAsync(artist, albumForm, cancellationToken).ConfigureAwait(false);
-            return HasImage(info);
-        }
-
-        /// <summary>
-        /// 让艺术家名与字形决定保持一致：决定为简体就把艺术家名转简体，
-        /// 为繁体就转繁体，避免出现「艺术家繁体 + 专辑简体」这种混搭。
-        /// </summary>
-        private static ArtistScriptDecision AlignArtistName(
-            ArtistScriptDecision decision,
-            string resolvedName,
-            IReadOnlyList<ArtistProbe> known)
-        {
-            if (decision == null || string.IsNullOrEmpty(resolvedName))
-            {
-                return decision;
-            }
-
-            if (decision.Script != "s" && decision.Script != "t")
-            {
-                return decision;
-            }
-
-            var aligned = ApplyScript(resolvedName, decision.Script);
-            if (string.Equals(aligned, decision.ArtistName, StringComparison.Ordinal))
-            {
-                return decision;
-            }
-
-            // 单字简繁表会把名字转坏（里→裏，優里→優裏），转出来的名字如果不在
-            // 已知候选里，说明 Last.fm 上并不存在，必须保留原名。
-            if (!IsKnownName(aligned, known))
-            {
-                return decision;
-            }
-
-            return new ArtistScriptDecision { Script = decision.Script, ArtistName = aligned, Reason = decision.Reason };
-        }
-
-        private static bool IsKnownName(string name, IReadOnlyList<ArtistProbe> known)
-        {
-            if (known == null || known.Count == 0)
-            {
-                return false;
-            }
-
-            for (var i = 0; i < known.Count; i++)
-            {
-                var probe = known[i];
-                if (probe != null && string.Equals(probe.Name, name, StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        /// <summary>
-        /// 解析不可用时的兜底：艺术家、专辑、曲名全部按库内原样提交，不做任何转换。
-        /// 目的是「宁可不规范化，也不丢记录」。
-        /// </summary>
-        private ArtistScriptDecision FallbackDecision(string artist, string track, string context)
-        {
-            _logger.Info(LogPrefix + "Artist resolution unavailable; submitting library names as-is (" + context +
-                         "): artist='" + (artist ?? string.Empty) + "', track='" + (track ?? string.Empty) + "'.");
-            return new ArtistScriptDecision
-            {
-                Script = "n",
-                ArtistName = string.IsNullOrWhiteSpace(artist) ? string.Empty : artist.Trim(),
-                Reason = "fallback:unresolved"
-            };
-        }
-
-        /// <summary>
-        /// 字形决定后（已经过专辑封面验证，或「全无封面 → 同语种繁体」兜底）才写永久别名表，
-        /// 让表里存的就是最终提交名（薛之謙 → 薛之谦）。
-        /// <paramref name="allowAliasWrite"/> 为 false 时（手工别名 / 临时别名命中 /
-        /// MB 不可用临时结论）绝不提升进永久表。
-        /// </summary>
-        private void NotifyScriptDecided(
-            string libraryArtist,
-            string resolvedName,
-            ArtistScriptDecision decision,
-            bool allowAliasWrite)
-        {
-            if (!allowAliasWrite || _onAliasConfirmed == null || decision == null ||
-                string.IsNullOrWhiteSpace(decision.ArtistName))
-            {
-                return;
-            }
-
-            try
-            {
-                var written = _onAliasConfirmed(
-                    libraryArtist,
-                    resolvedName,
-                    decision.ArtistName,
-                    decision.Reason ?? "unknown");
-                if (written)
-                {
-                    _logger.Info(LogPrefix + "Resolve '" + (libraryArtist ?? string.Empty) + "' -> '" +
-                                 decision.ArtistName + "' cover ok " +
-                                 "[alias written, reason=" + (decision.Reason ?? "unknown") + "].");
+                    File.Delete(path);
+                    _logger.Info(LogPrefix + "Removed legacy artist script cache: " + path);
                 }
             }
             catch (Exception ex)
             {
-                _logger.ErrorException(LogPrefix + "Alias write after cover verification failed for '" +
-                                       (libraryArtist ?? string.Empty) + "'.", ex);
+                _logger.ErrorException(LogPrefix + "Failed to remove legacy artist script cache.", ex);
             }
         }
 
-
-        private static bool HasImage(LastfmAlbumInfo info)
-        {
-            return info != null && info.image != null && info.image.Any(i => !string.IsNullOrWhiteSpace(i.text));
-        }
-
-        private void LoadScriptCache()
-        {
-            try
-            {
-                if (!File.Exists(_scriptCachePath))
-                {
-                    return;
-                }
-
-                var json = File.ReadAllText(_scriptCachePath);
-                var loaded = _jsonSerializer.DeserializeFromString<Dictionary<string, ArtistScriptDecision>>(json);
-                if (loaded == null)
-                {
-                    return;
-                }
-
-                lock (_scriptLock)
-                {
-                    foreach (var pair in loaded)
-                    {
-                        if (pair.Value != null)
-                        {
-                            _artistScript[pair.Key] = pair.Value;
-                        }
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.ErrorException(LogPrefix + "Failed to load artist script cache.", ex);
-            }
-        }
-
-        private void SaveScriptCache()
-        {
-            try
-            {
-                File.WriteAllText(_scriptCachePath, _jsonSerializer.SerializeToString(_artistScript));
-            }
-            catch (Exception ex)
-            {
-                _logger.ErrorException(LogPrefix + "Failed to save artist script cache.", ex);
-            }
-        }
-
-        private static string ApplyScript(string text, string script)
-        {
-            // "n"：该艺术家/该曲目按原样提交；含假名即日文，同样不套中文简繁表。
-            return ArtistScriptPlanner.ApplyScript(text, script);
-        }
-
-        private async Task ReportNowPlayingAsync(string artist, string track, string album, int durationSeconds, string mbid)
+        private async Task ReportNowPlayingAsync(string artist, string track, string album, int durationSeconds)
         {
             try
             {
@@ -1072,24 +662,18 @@ namespace Emby.Plugins.Lastfm.Playback
                     return;
                 }
 
-                var resolved = await _resolver.ResolveAsync(artist, CancellationToken.None, mbid).ConfigureAwait(false);
-                var decision = resolved != null
-                    ? await ResolveDecisionAsync(artist, resolved, album, CancellationToken.None).ConfigureAwait(false)
-                    : FallbackDecision(artist, track, "now playing");
-                var finalArtist = decision.ArtistName;
-                var finalTrack = ApplyScript(track, decision.Script);
-                var finalAlbum = ApplyScript(album, decision.Script);
-                var ok = await _client.UpdateNowPlayingAsync(finalArtist, finalTrack, finalAlbum, durationSeconds, CancellationToken.None).ConfigureAwait(false);
+                var names = ResolveNames(artist, album, track);
+                var ok = await _client.UpdateNowPlayingAsync(names.Artist, names.Track, names.Album, durationSeconds, CancellationToken.None).ConfigureAwait(false);
                 if (ok)
                 {
                     _logger.Info(
-                        LogPrefix + "Now playing reported: artist='" + finalArtist + "' (library: '" + (artist ?? string.Empty) +
-                        "', listeners: " + resolved.Listeners.ToString(CultureInfo.InvariantCulture) + "), track='" + finalTrack +
-                        "', album='" + (finalAlbum ?? string.Empty) + "', duration=" + durationSeconds.ToString(CultureInfo.InvariantCulture) + "s.");
+                        LogPrefix + "Now playing reported: artist='" + names.Artist + "' (library: '" + (artist ?? string.Empty) +
+                        "'), track='" + names.Track + "', album='" + (names.Album ?? string.Empty) +
+                        "', duration=" + durationSeconds.ToString(CultureInfo.InvariantCulture) + "s.");
                 }
                 else
                 {
-                    _logger.Error(LogPrefix + "Now playing was not accepted by Last.fm: artist='" + resolved.Name + "', track='" + track + "'.");
+                    _logger.Error(LogPrefix + "Now playing was not accepted by Last.fm: artist='" + names.Artist + "', track='" + names.Track + "'.");
                 }
             }
             catch (Exception ex)
@@ -1105,7 +689,6 @@ namespace Emby.Plugins.Lastfm.Playback
             string album;
             int duration;
             long timestamp;
-            string mbid;
             lock (state)
             {
                 artist = state.Artist;
@@ -1113,17 +696,16 @@ namespace Emby.Plugins.Lastfm.Playback
                 album = state.Album;
                 duration = state.DurationSeconds;
                 timestamp = state.StartedAtUnix > 0 ? state.StartedAtUnix : DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                mbid = state.MusicBrainzArtistId;
             }
 
-            _ = Task.Run(() => ScrobbleAsync(artist, track, album, duration, timestamp, mbid));
+            _ = Task.Run(() => ScrobbleAsync(artist, track, album, duration, timestamp));
         }
 
-        private async Task ScrobbleAsync(string artist, string track, string album, int durationSeconds, long timestamp, string mbid)
+        private async Task ScrobbleAsync(string artist, string track, string album, int durationSeconds, long timestamp)
         {
             try
             {
-                var result = await TrySubmitScrobbleAsync(artist, track, album, durationSeconds, timestamp, mbid, CancellationToken.None).ConfigureAwait(false);
+                var result = await TrySubmitScrobbleAsync(artist, track, album, durationSeconds, timestamp, CancellationToken.None).ConfigureAwait(false);
                 if (result == ScrobbleSubmitResult.Success)
                 {
                     // 网络恢复了：顺手把一个积压的补交轮次带上。
@@ -1157,8 +739,7 @@ namespace Emby.Plugins.Lastfm.Playback
         }
 
         /// <summary>
-        /// 解析艺术家/字形后提交一条记录。不吞异常（由调用方包裹），
-        /// 但把「解析不到 / Last.fm 拒绝」区分开：只有被拒绝才值得进补交队列。
+        /// 按 v3.0 流程（别名表 → 字形决策）处理后提交一条记录；只有被 Last.fm 拒绝才值得进补交队列。
         /// </summary>
         private async Task<ScrobbleSubmitResult> TrySubmitScrobbleAsync(
             string artist,
@@ -1166,7 +747,6 @@ namespace Emby.Plugins.Lastfm.Playback
             string album,
             int durationSeconds,
             long timestamp,
-            string mbid,
             CancellationToken cancellationToken)
         {
             if (string.IsNullOrWhiteSpace(track))
@@ -1174,26 +754,19 @@ namespace Emby.Plugins.Lastfm.Playback
                 return ScrobbleSubmitResult.Skipped;
             }
 
-            var resolved = await _resolver.ResolveAsync(artist, cancellationToken, mbid).ConfigureAwait(false);
-            // 解析失败（网络不可用、读接口被限）不能丢记录：退回用库内原名原样提交。
-            var decision = resolved != null
-                ? await ResolveDecisionAsync(artist, resolved, album, cancellationToken).ConfigureAwait(false)
-                : FallbackDecision(artist, track, "scrobble");
-            var finalArtist = decision.ArtistName;
-            var finalTrack = ApplyScript(track, decision.Script);
-            var finalAlbum = ApplyScript(album, decision.Script);
-            var ok = await _client.ScrobbleAsync(finalArtist, finalTrack, finalAlbum, timestamp, durationSeconds, cancellationToken).ConfigureAwait(false);
+            var names = ResolveNames(artist, album, track);
+            var ok = await _client.ScrobbleAsync(names.Artist, names.Track, names.Album, timestamp, durationSeconds, cancellationToken).ConfigureAwait(false);
             if (ok)
             {
                 _logger.Info(
-                    LogPrefix + "Scrobbled: artist='" + finalArtist + "' (library: '" + (artist ?? string.Empty) +
-                    "', listeners: " + resolved.Listeners.ToString(CultureInfo.InvariantCulture) + "), track='" + finalTrack +
-                    "', album='" + (finalAlbum ?? string.Empty) + "', duration=" + durationSeconds.ToString(CultureInfo.InvariantCulture) +
+                    LogPrefix + "Scrobbled: artist='" + names.Artist + "' (library: '" + (artist ?? string.Empty) +
+                    "'), track='" + names.Track + "', album='" + (names.Album ?? string.Empty) +
+                    "', duration=" + durationSeconds.ToString(CultureInfo.InvariantCulture) +
                     "s, timestamp=" + timestamp.ToString(CultureInfo.InvariantCulture) + ".");
                 return ScrobbleSubmitResult.Success;
             }
 
-            _logger.Error(LogPrefix + "Scrobble was not accepted by Last.fm: artist='" + resolved.Name + "', track='" + track + "'.");
+            _logger.Error(LogPrefix + "Scrobble was not accepted by Last.fm: artist='" + names.Artist + "', track='" + names.Track + "'.");
             return ScrobbleSubmitResult.Rejected;
         }
 
@@ -1274,14 +847,13 @@ namespace Emby.Plugins.Lastfm.Playback
                     ScrobbleSubmitResult result;
                     try
                     {
-                        // 队列里存的是库内原名；重新走解析/字形流程保持一致。
+                        // 队列里存的是库内原名；重新走 v3.0 的别名/字形流程保持一致。
                         result = await TrySubmitScrobbleAsync(
                             item.Artist,
                             item.Track,
                             item.Album,
                             item.Duration,
                             item.Timestamp,
-                            null,
                             cancellationToken).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException)
@@ -1360,125 +932,6 @@ namespace Emby.Plugins.Lastfm.Playback
                         return name.Trim();
                     }
                 }
-            }
-
-            return null;
-        }
-
-        private static readonly string[] MusicBrainzArtistKeys =
-        {
-            "MusicBrainzArtist",
-            "MusicBrainzAlbumArtist",
-            "MusicBrainzArtistId"
-        };
-
-        /// <summary>
-        /// 从 Audio item 的 ProviderIds 取 MusicBrainz artist id。
-        /// 拿不到就返回 null，交由 ArtistResolver 走「无 mbid 模式」，不影响上报。
-        /// </summary>
-        private string GetMusicBrainzArtistId(Audio item)
-        {
-            try
-            {
-                var fromItem = GetMusicBrainzArtistIdFromItem(item);
-                if (!string.IsNullOrWhiteSpace(fromItem))
-                {
-                    return fromItem;
-                }
-
-                // 曲目对象的 ProviderIds 往往是空的（MBID 落在 MusicArtist 实体上），
-                // 因此再按专辑艺术家名去艺术家实体里取一次。
-                return GetMusicBrainzArtistIdFromArtistEntity(item);
-            }
-            catch (Exception ex)
-            {
-                _logger.ErrorException(LogPrefix + "Failed to resolve MusicBrainz artist id.", ex);
-                return null;
-            }
-        }
-
-        private string GetMusicBrainzArtistIdFromArtistEntity(Audio item)
-        {
-            if (_libraryManager == null || item == null)
-            {
-                return null;
-            }
-
-            var names = new List<string>();
-            if (item.AlbumArtists != null)
-            {
-                names.AddRange(item.AlbumArtists);
-            }
-
-            if (item.Artists != null)
-            {
-                names.AddRange(item.Artists);
-            }
-
-            foreach (var name in names)
-            {
-                if (string.IsNullOrWhiteSpace(name))
-                {
-                    continue;
-                }
-
-                var wanted = name.Trim();
-                var query = new InternalItemsQuery
-                {
-                    IncludeItemTypes = new[] { "MusicArtist" },
-                    Recursive = true,
-                    SearchTerm = wanted
-                };
-
-                var artist = _libraryManager.GetItemList(query)
-                    .FirstOrDefault(i => i != null && string.Equals(i.Name, wanted, StringComparison.OrdinalIgnoreCase));
-                var mbid = artist != null ? GetMusicBrainzArtistIdFromIds(artist.ProviderIds) : null;
-                if (!string.IsNullOrWhiteSpace(mbid))
-                {
-                    return mbid;
-                }
-            }
-
-            return null;
-        }
-
-        private static string GetMusicBrainzArtistIdFromItem(Audio item)
-        {
-            return GetMusicBrainzArtistIdFromIds(item?.ProviderIds);
-        }
-
-        private static string GetMusicBrainzArtistIdFromIds(IDictionary<string, string> ids)
-        {
-            try
-            {
-                if (ids == null || ids.Count == 0)
-                {
-                    return null;
-                }
-
-                foreach (var key in MusicBrainzArtistKeys)
-                {
-                    string value;
-                    if (ids.TryGetValue(key, out value) && !string.IsNullOrWhiteSpace(value))
-                    {
-                        return value.Trim();
-                    }
-                }
-
-                // Emby 不同导入器的大小写可能不一致，再按不区分大小写兜底一次。
-                foreach (var pair in ids)
-                {
-                    if (pair.Key != null
-                        && pair.Key.IndexOf("musicbrainzartist", StringComparison.OrdinalIgnoreCase) >= 0
-                        && !string.IsNullOrWhiteSpace(pair.Value))
-                    {
-                        return pair.Value.Trim();
-                    }
-                }
-            }
-            catch
-            {
-                // 反射/字典异常一律视为拿不到 mbid。
             }
 
             return null;
@@ -1733,23 +1186,6 @@ namespace Emby.Plugins.Lastfm.Playback
             public string DeviceId;
             public string ItemId;
             public string PlaySessionId;
-            public string MusicBrainzArtistId;
         }
-    }
-
-    /// <summary>
-    /// 某位艺术家最终采用的字形与提交名：Script="t" 繁体 / "s" 简体 / "n" 原样不转换。
-    /// </summary>
-    public sealed class ArtistScriptDecision
-    {
-        public string Script { get; set; }
-
-        public string ArtistName { get; set; }
-
-        /// <summary>
-        /// 决定来源（如 "candidate:繁体" / "default:t" / "override:s"）。
-        /// 老缓存没有该字段时为 null，不影响读取。
-        /// </summary>
-        public string Reason { get; set; }
     }
 }

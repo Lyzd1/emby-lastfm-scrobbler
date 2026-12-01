@@ -12,8 +12,7 @@
 
   <ItemGroup>
     <!-- 直接编译插件里的真实纯函数实现，internal 也可被自测调用。 -->
-    <Compile Include="../../src/Lastfm/ArtistSelection.cs" Link="ArtistSelection.cs" />
-    <Compile Include="../../src/Lastfm/ArtistScriptPlanner.cs" Link="ArtistScriptPlanner.cs" />
+    <Compile Include="../../src/Lastfm/ArtistNamePolicy.cs" Link="ArtistNamePolicy.cs" />
     <Compile Include="../../src/Lastfm/ChineseConverter.cs" Link="ChineseConverter.cs" />
   </ItemGroup>
 
