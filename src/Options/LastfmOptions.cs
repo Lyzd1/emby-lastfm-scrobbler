@@ -51,6 +51,12 @@ namespace Emby.Plugins.Lastfm.Options
         [MaxValue(100)]
         public int ScrobblePercent { get; set; } = 90;
 
+        [DisplayName("待提交超时（分钟）")]
+        [Description("播放状态超过该分钟数仍未完成提交，则直接丢弃且不补交，默认 10 分钟。")]
+        [MinValue(1)]
+        [MaxValue(120)]
+        public int PendingTimeoutMinutes { get; set; } = 10;
+
         [DisplayName("强制字形表")]
         [Description("每行一条「艺术家=简体」或「艺术家=繁体」，用于覆盖自动判断（自动判断只看当次播放的那张专辑）。")]
         [EditMultiline(6)]

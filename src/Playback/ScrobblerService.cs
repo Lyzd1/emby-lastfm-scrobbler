@@ -12,6 +12,7 @@ using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Session;
 using System.Linq;
+using System.Reflection;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Logging;
 using MediaBrowser.Model.Serialization;
@@ -29,6 +30,12 @@ namespace Emby.Plugins.Lastfm.Playback
         private static readonly TimeSpan StateLifetime = TimeSpan.FromHours(6);
         private static readonly TimeSpan PruneInterval = TimeSpan.FromHours(1);
 
+        // Feishin 播放中不上报进度，Emby 约 60 秒后合成一次「空闲停止」。
+        // 状态建立后这个窗口内、且位置未达阈值的停止视为合成，先不提交也不销毁。
+        private static readonly TimeSpan SpuriousIdleStopWindow = TimeSpan.FromSeconds(90);
+        private static readonly TimeSpan PendingSweepInterval = TimeSpan.FromSeconds(30);
+        private const int DefaultPendingTimeoutMinutes = 10;
+
         private readonly ILogger _logger;
         private readonly ISessionManager _sessionManager;
         private readonly IUserDataManager _userDataManager;
@@ -42,7 +49,13 @@ namespace Emby.Plugins.Lastfm.Playback
             new Dictionary<string, ArtistScriptDecision>(StringComparer.Ordinal);
         private readonly object _scriptLock = new object();
 
+        // 主索引：sessionId|itemId（保持原有键格式）。
         private readonly ConcurrentDictionary<string, PlaybackState> _states =
+            new ConcurrentDictionary<string, PlaybackState>(StringComparer.Ordinal);
+
+        // 附加索引：PlaySessionId -> state。Feishin 结束上报时 Item 可能为 null，
+        // 只能靠 PlaySessionId 把这条结束事件接回开始时的状态。
+        private readonly ConcurrentDictionary<string, PlaybackState> _statesByPlaySession =
             new ConcurrentDictionary<string, PlaybackState>(StringComparer.Ordinal);
 
         private DateTime _lastPruneUtc = DateTime.MinValue;
@@ -75,6 +88,9 @@ namespace Emby.Plugins.Lastfm.Playback
             _sessionManager.PlaybackProgress += OnPlaybackProgress;
             _sessionManager.PlaybackStopped += OnPlaybackStopped;
 
+            // 每 30 秒清理一次超时未完成的待提交状态（只丢弃，不补交）。
+            _pollTimer = new Timer(_ => SweepPendingTimeouts(), null, PendingSweepInterval, PendingSweepInterval);
+
             _logger.Info(LogPrefix + "Playback source: Emby session events (PlaybackStart/Progress/Stopped).");
         }
 
@@ -96,8 +112,13 @@ namespace Emby.Plugins.Lastfm.Playback
 
                 var config = _configuration();
                 var now = DateTime.UtcNow;
-                var position = ToSeconds(e.PlaybackPositionTicks ?? 0);
                 var duration = GetDurationSeconds(item);
+                var position = NormalizePosition(ToSeconds(e.PlaybackPositionTicks ?? 0), duration);
+                var itemId = item.Id.ToString("N", CultureInfo.InvariantCulture);
+
+                // 下一首顶掉上一首：上一首不会再收到可靠的结束报告，
+                // 这里按「已听够阈值」结算一次（未达阈值则留给超时清理）。
+                ScrobblePreviousForSession(e, itemId, config);
 
                 var state = _states.GetOrAdd(key, _ => new PlaybackState());
                 bool reportNowPlaying;
@@ -107,6 +128,34 @@ namespace Emby.Plugins.Lastfm.Playback
                 int durationSeconds;
                 lock (state)
                 {
+                    // 同一首从头重播会带来新的 PlaySessionId，允许再记一次。
+                    var isNewPlaySession = !string.IsNullOrWhiteSpace(e.PlaySessionId)
+                        && !string.IsNullOrWhiteSpace(state.PlaySessionId)
+                        && !string.Equals(state.PlaySessionId, e.PlaySessionId, StringComparison.Ordinal);
+                    if (isNewPlaySession)
+                    {
+                        state.Scrobbled = false;
+                        state.NowPlayingReported = false;
+                        state.StartedAtUnix = 0;
+                        state.PositionSeconds = 0;
+                        state.Paused = false;
+                        state.CreatedUtc = now;
+                    }
+
+                    if (state.CreatedUtc == DateTime.MinValue)
+                    {
+                        state.CreatedUtc = now;
+                    }
+
+                    state.StateKey = key;
+                    state.SessionId = GetSessionId(e);
+                    state.DeviceId = e.DeviceId;
+                    state.ItemId = itemId;
+                    if (!string.IsNullOrWhiteSpace(e.PlaySessionId))
+                    {
+                        state.PlaySessionId = e.PlaySessionId;
+                    }
+
                     state.PositionSeconds = Math.Max(state.PositionSeconds, position);
                     state.DurationSeconds = duration;
                     state.TrackName = item.Name;
@@ -129,6 +178,8 @@ namespace Emby.Plugins.Lastfm.Playback
                     album = state.Album;
                     durationSeconds = state.DurationSeconds;
                 }
+
+                RegisterPlaySession(state, e.PlaySessionId);
 
                 if (reportNowPlaying)
                 {
@@ -159,15 +210,29 @@ namespace Emby.Plugins.Lastfm.Playback
                     return;
                 }
 
-                var config = _configuration();
                 var now = DateTime.UtcNow;
-                var position = ToSeconds(e.PlaybackPositionTicks ?? 0);
                 var duration = GetDurationSeconds(item);
+                var position = NormalizePosition(ToSeconds(e.PlaybackPositionTicks ?? 0), duration);
+                var itemId = item.Id.ToString("N", CultureInfo.InvariantCulture);
+                var pauseFlagPresent = TryGetPausedFlag(e, out var paused);
 
                 var state = _states.GetOrAdd(key, _ => new PlaybackState());
-                bool shouldScrobble = false;
                 lock (state)
                 {
+                    if (state.CreatedUtc == DateTime.MinValue)
+                    {
+                        state.CreatedUtc = now;
+                    }
+
+                    state.StateKey = key;
+                    state.SessionId = GetSessionId(e);
+                    state.DeviceId = e.DeviceId;
+                    state.ItemId = itemId;
+                    if (!string.IsNullOrWhiteSpace(e.PlaySessionId))
+                    {
+                        state.PlaySessionId = e.PlaySessionId;
+                    }
+
                     state.PositionSeconds = Math.Max(state.PositionSeconds, position);
                     if (duration > 0)
                     {
@@ -181,19 +246,22 @@ namespace Emby.Plugins.Lastfm.Playback
                         state.Artist = GetArtist(item);
                     }
 
+                    if (pauseFlagPresent)
+                    {
+                        state.Paused = paused;
+                    }
+
                     state.LastUpdateUtc = now;
                     if (state.StartedAtUnix == 0)
                     {
                         state.StartedAtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - (long)state.PositionSeconds;
                     }
 
-                    // 进度事件只更新位置，不提交记录；是否「听完」由 PlaybackStopped 判定。
+                    // 进度事件只更新位置（含暂停/恢复标记），不提交记录；
+                    // 是否「听完」由 PlaybackStopped 或下一首 PlaybackStart 判定。
                 }
 
-                if (shouldScrobble)
-                {
-                    FireScrobble(state);
-                }
+                RegisterPlaySession(state, e.PlaySessionId);
 
                 PruneIfNeeded(now);
             }
@@ -207,30 +275,90 @@ namespace Emby.Plugins.Lastfm.Playback
         {
             try
             {
+                var now = DateTime.UtcNow;
                 var item = e?.Item as Audio;
-                if (item == null)
-                {
-                    return;
-                }
 
-                var key = GetStateKey(e, item);
-                if (key == null)
+                string key;
+                PlaybackState state;
+                if (item != null)
                 {
-                    return;
+                    key = GetStateKey(e, item);
+                    if (key == null)
+                    {
+                        return;
+                    }
+
+                    state = _states.GetOrAdd(key, _ => new PlaybackState());
+                }
+                else
+                {
+                    // Feishin 真正播完时经常上报一条 Item 为 null、但 PlaySessionId
+                    // 与开始时相同的结束事件，只能靠 PlaySessionId 找回缓存曲目。
+                    state = FindStateByPlaySession(e?.PlaySessionId, null);
+                    if (state == null)
+                    {
+                        return;
+                    }
+
+                    key = state.StateKey;
                 }
 
                 var config = _configuration();
-                var now = DateTime.UtcNow;
-                var position = ToSeconds(e.PlaybackPositionTicks ?? 0);
-                var duration = GetDurationSeconds(item);
+                var duration = item != null ? GetDurationSeconds(item) : 0;
+                var knownDuration = duration > 0 ? duration : state.DurationSeconds;
+                var position = NormalizePosition(ToSeconds(e?.PlaybackPositionTicks ?? 0), knownDuration);
+                var itemId = item != null ? item.Id.ToString("N", CultureInfo.InvariantCulture) : null;
+                var pauseFlagPresent = TryGetPausedFlag(e, out var paused);
 
-                var state = _states.GetOrAdd(key, _ => new PlaybackState());
+                if (item == null)
+                {
+                    _logger.Info(LogPrefix + "Resolved stop by PlaySessionId: track='" + (state.TrackName ?? string.Empty) +
+                                 "', position=" + position.ToString("0.###", CultureInfo.InvariantCulture) +
+                                 "s, playSessionId=" + (e?.PlaySessionId ?? string.Empty) + ".");
+                }
+
                 bool shouldScrobble = false;
                 lock (state)
                 {
-                    if (e.PlayedToCompletion && duration > 0)
+                    if (state.CreatedUtc == DateTime.MinValue)
                     {
-                        position = duration;
+                        state.CreatedUtc = now;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(key))
+                    {
+                        state.StateKey = key;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(e?.PlaySessionId))
+                    {
+                        state.PlaySessionId = e.PlaySessionId;
+                    }
+
+                    if (string.IsNullOrWhiteSpace(state.SessionId))
+                    {
+                        state.SessionId = GetSessionId(e);
+                    }
+
+                    if (string.IsNullOrWhiteSpace(state.DeviceId))
+                    {
+                        state.DeviceId = e?.DeviceId;
+                    }
+
+                    if (itemId != null)
+                    {
+                        state.ItemId = itemId;
+                    }
+
+                    // 位置为 0 的结束报告（常见于手动停止）沿用已知的最后位置。
+                    if (position <= 0 && state.PositionSeconds > 0)
+                    {
+                        position = state.PositionSeconds;
+                    }
+
+                    if (e != null && e.PlayedToCompletion && state.DurationSeconds > 0)
+                    {
+                        position = state.DurationSeconds;
                     }
 
                     state.PositionSeconds = Math.Max(state.PositionSeconds, position);
@@ -239,11 +367,19 @@ namespace Emby.Plugins.Lastfm.Playback
                         state.DurationSeconds = duration;
                     }
 
-                    state.TrackName = item.Name;
-                    state.Album = item.Album;
-                    if (string.IsNullOrWhiteSpace(state.Artist))
+                    if (item != null)
                     {
-                        state.Artist = GetArtist(item);
+                        state.TrackName = item.Name;
+                        state.Album = item.Album;
+                        if (string.IsNullOrWhiteSpace(state.Artist))
+                        {
+                            state.Artist = GetArtist(item);
+                        }
+                    }
+
+                    if (pauseFlagPresent)
+                    {
+                        state.Paused = paused;
                     }
 
                     state.LastUpdateUtc = now;
@@ -252,12 +388,26 @@ namespace Emby.Plugins.Lastfm.Playback
                         state.StartedAtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - (long)state.PositionSeconds;
                     }
 
-                    if (config != null && config.EnableScrobbling && !state.Scrobbled && ReachedStopThreshold(state, config))
+                    if (config != null && config.EnableScrobbling && !state.Scrobbled && state.PositionSeconds > 0)
                     {
-                        state.Scrobbled = true;
-                        shouldScrobble = true;
+                        if (ReachedStopThreshold(state, config))
+                        {
+                            state.Scrobbled = true;
+                            shouldScrobble = true;
+                        }
+                        else if (IsSpuriousIdleStop(state, now))
+                        {
+                            // Emby 约 60 秒后合成的「空闲停止」：用户其实还在听。
+                            // 不提交、不销毁状态，等后续 Unpause / 真实结束 / 下一首。
+                            _logger.Info(LogPrefix + "Deferred spurious idle stop: track='" + (state.TrackName ?? string.Empty) +
+                                         "', position=" + state.PositionSeconds.ToString("0.###", CultureInfo.InvariantCulture) +
+                                         "s, elapsed=" + (now - state.CreatedUtc).TotalSeconds.ToString("0", CultureInfo.InvariantCulture) +
+                                         "s.");
+                        }
                     }
                 }
+
+                RegisterPlaySession(state, e?.PlaySessionId);
 
                 if (shouldScrobble)
                 {
@@ -269,6 +419,169 @@ namespace Emby.Plugins.Lastfm.Playback
             catch (Exception ex)
             {
                 _logger.ErrorException(LogPrefix + "Unhandled error in the PlaybackStopped handler.", ex);
+            }
+        }
+
+        /// <summary>
+        /// Feishin 不上报播放进度，Emby 约 60 秒后补一条「空闲停止」：
+        /// 位置合法、非零、在状态建立 90 秒内、且明显没到结尾，视为合成事件。
+        /// </summary>
+        private static bool IsSpuriousIdleStop(PlaybackState state, DateTime now)
+        {
+            if (state.PositionSeconds <= 0)
+            {
+                return false;
+            }
+
+            var elapsed = now - state.CreatedUtc;
+            if (elapsed < TimeSpan.Zero || elapsed > SpuriousIdleStopWindow)
+            {
+                return false;
+            }
+
+            // 无时长信息时保守地先等待。
+            if (state.DurationSeconds <= 0)
+            {
+                return true;
+            }
+
+            return state.PositionSeconds < state.DurationSeconds * 0.9;
+        }
+
+        /// <summary>
+        /// 微秒 bug：Feishin 偶尔把毫秒再乘 1000 上报（如 231133333 ms）。
+        /// 若原始秒数远超时长且除以 1000 后落在合理区间，则纠正。
+        /// </summary>
+        private double NormalizePosition(double position, int durationSeconds)
+        {
+            if (position <= 0 || durationSeconds <= 0 || position <= durationSeconds * 10.0)
+            {
+                return position;
+            }
+
+            var normalized = position / 1000.0;
+            if (normalized < 0 || normalized > durationSeconds * 1.5)
+            {
+                return position;
+            }
+
+            _logger.Info(LogPrefix + "Position unit corrected: raw=" +
+                         position.ToString("0.###", CultureInfo.InvariantCulture) + "s, normalized=" +
+                         normalized.ToString("0.###", CultureInfo.InvariantCulture) + "s, duration=" +
+                         durationSeconds.ToString(CultureInfo.InvariantCulture) + "s.");
+            return normalized;
+        }
+
+        /// <summary>下一首开始播放时，结算同一会话中上一首尚未提交且已达阈值的状态。</summary>
+        private void ScrobblePreviousForSession(PlaybackProgressEventArgs e, string currentItemId, PluginConfiguration config)
+        {
+            if (config == null || !config.EnableScrobbling)
+            {
+                return;
+            }
+
+            var groupKey = GetSessionId(e);
+            var deviceId = e?.DeviceId;
+            if (string.IsNullOrWhiteSpace(groupKey) && string.IsNullOrWhiteSpace(deviceId))
+            {
+                return;
+            }
+
+            foreach (var pair in _states)
+            {
+                var state = pair.Value;
+                if (state == null || state.Scrobbled)
+                {
+                    continue;
+                }
+
+                if (string.Equals(state.ItemId, currentItemId, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var sameSession = !string.IsNullOrWhiteSpace(groupKey)
+                    && !string.IsNullOrWhiteSpace(state.SessionId)
+                    && string.Equals(state.SessionId, groupKey, StringComparison.OrdinalIgnoreCase);
+                var sameDevice = !string.IsNullOrWhiteSpace(deviceId)
+                    && !string.IsNullOrWhiteSpace(state.DeviceId)
+                    && string.Equals(state.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase);
+                if (!sameSession && !sameDevice)
+                {
+                    continue;
+                }
+
+                var fire = false;
+                lock (state)
+                {
+                    if (!state.Scrobbled && state.StartedAtUnix > 0 && ReachedStopThreshold(state, config))
+                    {
+                        state.Scrobbled = true;
+                        fire = true;
+                    }
+                }
+
+                if (fire)
+                {
+                    FireScrobble(state);
+                }
+            }
+        }
+
+        /// <summary>每 30 秒扫描一次：超过 PendingTimeoutMinutes 仍未提交的状态直接丢弃。</summary>
+        private void SweepPendingTimeouts()
+        {
+            try
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                var config = _configuration();
+                var minutes = config != null && config.PendingTimeoutMinutes > 0
+                    ? config.PendingTimeoutMinutes
+                    : DefaultPendingTimeoutMinutes;
+                var cutoff = DateTime.UtcNow.AddMinutes(-minutes);
+
+                foreach (var pair in _states)
+                {
+                    var state = pair.Value;
+                    if (state == null || state.Scrobbled || state.StartedAtUnix <= 0)
+                    {
+                        continue;
+                    }
+
+                    if (state.LastUpdateUtc > cutoff)
+                    {
+                        continue;
+                    }
+
+                    PlaybackState removed;
+                    if (!_states.TryRemove(pair.Key, out removed))
+                    {
+                        continue;
+                    }
+
+                    RemoveFromPlaySessionIndex(state);
+
+                    double position;
+                    string track;
+                    lock (state)
+                    {
+                        position = state.PositionSeconds;
+                        track = state.TrackName;
+                    }
+
+                    _logger.Info(LogPrefix + "Pending scrobble cancelled after timeout: track='" + (track ?? string.Empty) +
+                                 "', position=" + position.ToString("0.###", CultureInfo.InvariantCulture) +
+                                 "s, idle=" + (DateTime.UtcNow - state.LastUpdateUtc).TotalMinutes.ToString("0.0", CultureInfo.InvariantCulture) +
+                                 "min.");
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.ErrorException(LogPrefix + "Pending timeout sweep failed.", ex);
             }
         }
 
@@ -298,7 +611,13 @@ namespace Emby.Plugins.Lastfm.Playback
             if (state.DurationSeconds > 0)
             {
                 var threshold = Math.Max(minimum, state.DurationSeconds * ToPercent(config.ScrobblePercent) / 100.0);
-                return state.PositionSeconds >= threshold;
+                if (state.PositionSeconds >= threshold)
+                {
+                    return true;
+                }
+
+                // 播到结尾 5 秒以内一律算听完（处理客户端时长尾差）。
+                return state.PositionSeconds >= state.DurationSeconds - 5;
             }
 
             return true;
@@ -810,6 +1129,145 @@ namespace Emby.Plugins.Lastfm.Playback
             return sessionId + "|" + item.Id.ToString("N", CultureInfo.InvariantCulture);
         }
 
+        private static string GetSessionId(PlaybackProgressEventArgs e)
+        {
+            var sessionId = e?.Session?.Id;
+            if (string.IsNullOrWhiteSpace(sessionId))
+            {
+                sessionId = e?.DeviceId;
+            }
+
+            return string.IsNullOrWhiteSpace(sessionId) ? null : sessionId;
+        }
+
+        /// <summary>
+        /// 反射读取事件参数上可能存在的暂停标记（属性名包含 "Paused" 的 bool），
+        /// 不存在或读取失败时返回 false，绝不抛异常。
+        /// </summary>
+        private static bool TryGetPausedFlag(object args, out bool paused)
+        {
+            paused = false;
+            if (args == null)
+            {
+                return false;
+            }
+
+            try
+            {
+                foreach (var property in args.GetType().GetProperties(BindingFlags.Public | BindingFlags.Instance))
+                {
+                    if (property.PropertyType != typeof(bool) || property.GetIndexParameters().Length != 0)
+                    {
+                        continue;
+                    }
+
+                    if (property.Name.IndexOf("Paused", StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        continue;
+                    }
+
+                    var value = property.GetValue(args, null);
+                    if (value is bool flag)
+                    {
+                        paused = flag;
+                        return true;
+                    }
+                }
+            }
+            catch
+            {
+                // 反射失败视为事件没有暂停标记。
+            }
+
+            return false;
+        }
+
+        private void RegisterPlaySession(PlaybackState state, string playSessionId)
+        {
+            if (state == null || string.IsNullOrWhiteSpace(playSessionId))
+            {
+                return;
+            }
+
+            _statesByPlaySession[playSessionId] = state;
+        }
+
+        /// <summary>PlaySessionId 形如 "&lt;clientId&gt;-&lt;itemId&gt;"，取出客户端部分。</summary>
+        private static string GetPlaySessionClientPart(string playSessionId)
+        {
+            if (string.IsNullOrWhiteSpace(playSessionId))
+            {
+                return null;
+            }
+
+            var separator = playSessionId.LastIndexOf('-');
+            return separator > 0 ? playSessionId.Substring(0, separator) : playSessionId;
+        }
+
+        /// <summary>
+        /// 按 PlaySessionId 找状态：先精确匹配；再退化到「客户端前缀相同（且 itemId 相同时）」，
+        /// 以兼容事件里只带客户端部分的情况。
+        /// </summary>
+        private PlaybackState FindStateByPlaySession(string playSessionId, string itemId)
+        {
+            if (string.IsNullOrWhiteSpace(playSessionId))
+            {
+                return null;
+            }
+
+            PlaybackState exact;
+            if (_statesByPlaySession.TryGetValue(playSessionId, out exact) && exact != null)
+            {
+                return exact;
+            }
+
+            var clientPart = GetPlaySessionClientPart(playSessionId);
+            PlaybackState best = null;
+            foreach (var pair in _statesByPlaySession)
+            {
+                var candidate = pair.Value;
+                if (candidate == null)
+                {
+                    continue;
+                }
+
+                if (!string.Equals(GetPlaySessionClientPart(pair.Key), clientPart, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (!string.IsNullOrWhiteSpace(itemId)
+                    && !string.Equals(candidate.ItemId, itemId, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (best == null || candidate.LastUpdateUtc > best.LastUpdateUtc)
+                {
+                    best = candidate;
+                }
+            }
+
+            return best;
+        }
+
+        private void RemoveFromPlaySessionIndex(PlaybackState state)
+        {
+            if (state == null)
+            {
+                return;
+            }
+
+            foreach (var pair in _statesByPlaySession)
+            {
+                if (ReferenceEquals(pair.Value, state))
+                {
+                    PlaybackState removed;
+                    _statesByPlaySession.TryRemove(pair.Key, out removed);
+                }
+            }
+        }
+
         private void PruneIfNeeded(DateTime now)
         {
             if (now - _lastPruneUtc < PruneInterval)
@@ -824,7 +1282,10 @@ namespace Emby.Plugins.Lastfm.Playback
                 if (pair.Value.LastUpdateUtc < cutoff)
                 {
                     PlaybackState removed;
-                    _states.TryRemove(pair.Key, out removed);
+                    if (_states.TryRemove(pair.Key, out removed))
+                    {
+                        RemoveFromPlaySessionIndex(removed);
+                    }
                 }
             }
         }
@@ -847,6 +1308,7 @@ namespace Emby.Plugins.Lastfm.Playback
             }
 
             _states.Clear();
+            _statesByPlaySession.Clear();
         }
 
         private sealed class PlaybackState
@@ -854,12 +1316,19 @@ namespace Emby.Plugins.Lastfm.Playback
             public double PositionSeconds;
             public int DurationSeconds;
             public long StartedAtUnix;
+            public DateTime CreatedUtc;
+            public DateTime LastUpdateUtc;
             public bool NowPlayingReported;
             public bool Scrobbled;
-            public DateTime LastUpdateUtc;
+            public bool Paused;
             public string TrackName;
             public string Album;
             public string Artist;
+            public string StateKey;
+            public string SessionId;
+            public string DeviceId;
+            public string ItemId;
+            public string PlaySessionId;
         }
     }
 

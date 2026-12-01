@@ -64,6 +64,7 @@ namespace Emby.Plugins.Lastfm.Options
                 configuration.EnableScrobbling = _options.EnableScrobbling;
                 configuration.MinScrobbleSeconds = _options.MinScrobbleSeconds;
                 configuration.ScrobblePercent = _options.ScrobblePercent;
+                configuration.PendingTimeoutMinutes = _options.PendingTimeoutMinutes;
                 configuration.ArtistAliases = _options.ArtistAliases;
                 configuration.ScriptOverrides = _options.ScriptOverrides;
 
@@ -108,6 +109,11 @@ namespace Emby.Plugins.Lastfm.Options
                 options.EnableScrobbling = configuration.EnableScrobbling;
                 options.MinScrobbleSeconds = configuration.MinScrobbleSeconds;
                 options.ScrobblePercent = configuration.ScrobblePercent;
+                if (configuration.PendingTimeoutMinutes > 0)
+                {
+                    options.PendingTimeoutMinutes = configuration.PendingTimeoutMinutes;
+                }
+
                 if (!string.IsNullOrWhiteSpace(configuration.ArtistAliases))
                 {
                     options.ArtistAliases = configuration.ArtistAliases;

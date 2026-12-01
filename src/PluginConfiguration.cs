@@ -37,6 +37,11 @@ namespace Emby.Plugins.Lastfm
         public int ScrobbleAfterSeconds { get; set; } = 240;
 
         /// <summary>
+        /// 待提交状态超过该分钟数仍未完成，则直接丢弃（不补交）。默认 10 分钟。
+        /// </summary>
+        public int PendingTimeoutMinutes { get; set; } = 10;
+
+        /// <summary>
         /// Multi-line alias table, "<c>library artist=Last.fm artist</c>" per line.
         /// </summary>
         public string ArtistAliases { get; set; } = DefaultAliases;
