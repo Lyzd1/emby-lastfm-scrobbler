@@ -1,0 +1,397 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+#if !APPLE_NAMING_TESTS
+using MediaBrowser.Common.Net;
+using MediaBrowser.Model.Logging;
+using MediaBrowser.Model.Serialization;
+#endif
+
+namespace Emby.Plugins.Lastfm
+{
+    /// <summary>
+    /// v3.1 Apple Music（iTunes Search API）官方名解析。
+    ///
+    /// 纯函数部分（Normalize / IsAlbumMatch / IsArtistMatch）不依赖 Emby，可离线自测；
+    /// ResolveAsync 负责三级回退，任何异常都被吞掉并返回 null（调用方据此不写别名表）。
+    ///
+    /// 比较规则：先 t2s 再 Normalize，简繁等价只用于比较，输出永远用 Apple 原文。
+    /// </summary>
+    internal sealed class AppleMusicNaming
+    {
+        private const string SearchEndpoint = "https://itunes.apple.com/search";
+        private const string LogPrefix = "[LastFM] ";
+        private const string UserAgentValue = "EmbyLastfmScrobbler/3.1.0";
+        private const int TimeoutMs = 8000;
+        private const int MaxAttempts = 2;
+        private const int RetryDelayMs = 1000;
+        private const int ResultLimit = 5;
+        private const string SearchMedia = "music";
+
+#if !APPLE_NAMING_TESTS
+        private readonly IHttpClient _httpClient;
+        private readonly IJsonSerializer _jsonSerializer;
+        private readonly ILogger _logger;
+
+        public AppleMusicNaming(IHttpClient httpClient, IJsonSerializer jsonSerializer, ILogger logger)
+        {
+            _httpClient = httpClient;
+            _jsonSerializer = jsonSerializer;
+            _logger = logger;
+        }
+
+        /// <summary>
+        /// 三级回退解析歌手官方名：
+        /// A. entity=album，term="艺术家 专辑"，候选必须同时通过专辑名与歌手名校验；
+        /// B. entity=musicArtist，term=艺术家，候选通过歌手名校验（只有唯一候选时信任
+        ///    Apple 对精确名查询给出的身份结果，用于 藤井風→Fujii Kaze 这类转写官方名）；
+        /// C. 都不中，返回库内名（调用方写占位）。
+        /// 网络失败/超时/限流/解析失败返回 null（调用方不写表、本次用库内名继续）。
+        /// </summary>
+        public async Task<string> ResolveAsync(string artist, string album, CancellationToken cancellationToken)
+        {
+            var libraryArtist = string.IsNullOrWhiteSpace(artist) ? string.Empty : artist.Trim();
+            if (libraryArtist.Length == 0)
+            {
+                return artist;
+            }
+
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(album))
+                {
+                    var albumResponse = await SearchAsync(libraryArtist + " " + album.Trim(), "album", cancellationToken)
+                        .ConfigureAwait(false);
+                    if (albumResponse == null)
+                    {
+                        return null;
+                    }
+
+                    var albumArtist = FindAlbumArtist(albumResponse, libraryArtist, album);
+                    if (albumArtist != null)
+                    {
+                        _logger?.Debug(LogPrefix + "Apple Music album match: '" + libraryArtist + "' / '" + album +
+                                       "' -> artist '" + albumArtist + "'.");
+                        return albumArtist;
+                    }
+                }
+
+                var artistResponse = await SearchAsync(libraryArtist, "musicArtist", cancellationToken)
+                    .ConfigureAwait(false);
+                if (artistResponse == null)
+                {
+                    return null;
+                }
+
+                var resolved = FindArtistName(artistResponse, libraryArtist);
+                if (resolved != null)
+                {
+                    _logger?.Debug(LogPrefix + "Apple Music artist match: '" + libraryArtist + "' -> '" + resolved + "'.");
+                    return resolved;
+                }
+
+                // C：Apple 明确没有匹配项，返回库内名（写占位，避免每首歌重查）。
+                _logger?.Debug(LogPrefix + "Apple Music has no match for '" + libraryArtist + "'; keeping library name.");
+                return libraryArtist;
+            }
+            catch (OperationCanceledException)
+            {
+                _logger?.Debug(LogPrefix + "Apple Music lookup cancelled for '" + libraryArtist + "'.");
+                return null;
+            }
+            catch (Exception ex)
+            {
+                _logger?.ErrorException(LogPrefix + "Apple Music lookup failed for '" + libraryArtist + "'.", ex);
+                return null;
+            }
+        }
+
+        private async Task<AppleSearchResponse> SearchAsync(string term, string entity, CancellationToken cancellationToken)
+        {
+            if (string.IsNullOrWhiteSpace(term))
+            {
+                return null;
+            }
+
+            var url = BuildSearchUrl(term, entity);
+            for (var attempt = 1; attempt <= MaxAttempts; attempt++)
+            {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return null;
+                }
+
+                try
+                {
+                    var options = new HttpRequestOptions
+                    {
+                        Url = url,
+                        TimeoutMs = TimeoutMs,
+                        CancellationToken = cancellationToken,
+                        UserAgent = UserAgentValue,
+                        EnableHttpCompression = true,
+                        LogErrors = false,
+                        LogRequest = false
+                    };
+
+                    using (var response = await _httpClient.GetResponse(options).ConfigureAwait(false))
+                    {
+                        if (response == null)
+                        {
+                            _logger?.Info(LogPrefix + "Apple Music returned no response (entity=" + entity + ", attempt " +
+                                          attempt + ").");
+                        }
+                        else if (response.StatusCode != HttpStatusCode.OK)
+                        {
+                            _logger?.Info(LogPrefix + "Apple Music returned HTTP " + (int)response.StatusCode +
+                                          " (entity=" + entity + ", attempt " + attempt + ").");
+                        }
+                        else
+                        {
+                            var body = await ReadBodyAsync(response).ConfigureAwait(false);
+                            if (!string.IsNullOrWhiteSpace(body))
+                            {
+                                var parsed = _jsonSerializer.DeserializeFromString<AppleSearchResponse>(body);
+                                if (parsed != null)
+                                {
+                                    return parsed;
+                                }
+                            }
+
+                            _logger?.Info(LogPrefix + "Apple Music returned an empty/unparseable body (entity=" + entity +
+                                          ", attempt " + attempt + ").");
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    return null;
+                }
+                catch (Exception ex)
+                {
+                    _logger?.Info(LogPrefix + "Apple Music request failed (entity=" + entity + ", attempt " + attempt +
+                                  "): " + ex.Message);
+                }
+
+                if (attempt < MaxAttempts)
+                {
+                    try
+                    {
+                        await Task.Delay(RetryDelayMs, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return null;
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        private static string BuildSearchUrl(string term, string entity)
+        {
+            var builder = new StringBuilder(SearchEndpoint.Length + term.Length * 3 + 64);
+            builder.Append(SearchEndpoint);
+            builder.Append("?term=").Append(Uri.EscapeDataString(term ?? string.Empty));
+            builder.Append("&entity=").Append(Uri.EscapeDataString(entity ?? string.Empty));
+            builder.Append("&limit=").Append(ResultLimit);
+            builder.Append("&media=").Append(SearchMedia);
+            return builder.ToString();
+        }
+
+        private static async Task<string> ReadBodyAsync(HttpResponseInfo response)
+        {
+            if (response?.Content == null)
+            {
+                return null;
+            }
+
+            using (var reader = new StreamReader(response.Content, Encoding.UTF8))
+            {
+                return await reader.ReadToEndAsync().ConfigureAwait(false);
+            }
+        }
+#endif
+
+        /// <summary>
+        /// A 步候选筛选：专辑名与歌手名必须同时匹配，任一不满足即拒绝
+        /// （已实测反例：林俊杰 Message in a Bottle 只返回 Taylor Swift）。
+        /// </summary>
+        internal static string FindAlbumArtist(AppleSearchResponse response, string libraryArtist, string album)
+        {
+            if (response?.results == null)
+            {
+                return null;
+            }
+
+            foreach (var item in response.results)
+            {
+                if (item == null || string.IsNullOrWhiteSpace(item.artistName) ||
+                    string.IsNullOrWhiteSpace(item.collectionName))
+                {
+                    continue;
+                }
+
+                if (!IsAlbumItem(item))
+                {
+                    continue;
+                }
+
+                if (IsAlbumMatch(item.collectionName, album) && IsArtistMatch(item.artistName, libraryArtist))
+                {
+                    return item.artistName.Trim();
+                }
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// B 步候选筛选：优先返回第一个歌手名匹配的候选；精确名查询只得到唯一歌手时
+        /// 信任 Apple 的身份匹配（允许转写官方名，实测 藤井風 -> Fujii Kaze）。
+        /// </summary>
+        internal static string FindArtistName(AppleSearchResponse response, string libraryArtist)
+        {
+            if (response?.results == null)
+            {
+                return null;
+            }
+
+            var candidates = new List<AppleSearchItem>();
+            foreach (var item in response.results)
+            {
+                if (item == null || string.IsNullOrWhiteSpace(item.artistName))
+                {
+                    continue;
+                }
+
+                candidates.Add(item);
+            }
+
+            foreach (var candidate in candidates)
+            {
+                if (IsArtistMatch(candidate.artistName, libraryArtist))
+                {
+                    return candidate.artistName.Trim();
+                }
+            }
+
+            if (candidates.Count == 1)
+            {
+                return candidates[0].artistName.Trim();
+            }
+
+            return null;
+        }
+
+        private static bool IsAlbumItem(AppleSearchItem item)
+        {
+            if (string.Equals(item.wrapperType, "collection", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            return string.Equals(item.collectionType, "Album", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// 比较键：先 t2s（简繁等价只用于比较），再小写、去掉空格/标点、去掉括号及其内容。
+        /// </summary>
+        public static string Normalize(string value)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                return string.Empty;
+            }
+
+            var simplified = ChineseConverter.ToSimplified(value);
+            var builder = new StringBuilder(simplified.Length);
+            var depth = 0;
+            foreach (var ch in simplified.ToLowerInvariant())
+            {
+                if (IsOpenBracket(ch))
+                {
+                    depth++;
+                    continue;
+                }
+
+                if (IsCloseBracket(ch))
+                {
+                    if (depth > 0)
+                    {
+                        depth--;
+                    }
+
+                    continue;
+                }
+
+                if (depth == 0 && char.IsLetterOrDigit(ch))
+                {
+                    builder.Append(ch);
+                }
+            }
+
+            return builder.ToString();
+        }
+
+        /// <summary>专辑名匹配：相等或互相包含（任一为另一的子串）。</summary>
+        public static bool IsAlbumMatch(string appleAlbum, string libraryAlbum)
+        {
+            return IsMatch(appleAlbum, libraryAlbum);
+        }
+
+        /// <summary>歌手名匹配：相等或互相包含（含「库内名是 Apple 名的子串」）。</summary>
+        public static bool IsArtistMatch(string appleArtist, string libraryArtist)
+        {
+            return IsMatch(appleArtist, libraryArtist);
+        }
+
+        private static bool IsMatch(string appleValue, string libraryValue)
+        {
+            var apple = Normalize(appleValue);
+            var library = Normalize(libraryValue);
+            if (apple.Length == 0 || library.Length == 0)
+            {
+                return false;
+            }
+
+            return string.Equals(apple, library, StringComparison.Ordinal)
+                || apple.IndexOf(library, StringComparison.Ordinal) >= 0
+                || library.IndexOf(apple, StringComparison.Ordinal) >= 0;
+        }
+
+        private static bool IsOpenBracket(char ch)
+        {
+            return ch == '(' || ch == '（' || ch == '[' || ch == '【' || ch == '{' || ch == '｛';
+        }
+
+        private static bool IsCloseBracket(char ch)
+        {
+            return ch == ')' || ch == '）' || ch == ']' || ch == '】' || ch == '}' || ch == '｝';
+        }
+    }
+
+    /// <summary>iTunes Search API 响应的最小映射（Emby 的 IJsonSerializer 按属性名填充）。</summary>
+    internal sealed class AppleSearchResponse
+    {
+        public int resultCount { get; set; }
+
+        public AppleSearchItem[] results { get; set; }
+    }
+
+    internal sealed class AppleSearchItem
+    {
+        public string wrapperType { get; set; }
+
+        public string collectionType { get; set; }
+
+        public string artistName { get; set; }
+
+        public string collectionName { get; set; }
+    }
+}

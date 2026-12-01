@@ -44,6 +44,8 @@ namespace Emby.Plugins.Lastfm.Playback
         private readonly LastfmClient _client;
         private readonly Func<PluginConfiguration> _configuration;
         private readonly PendingScrobbleStore _pendingStore;
+        private readonly AppleMusicNaming _appleNaming;
+        private readonly Action<string, string> _persistAlias;
         private readonly SemaphoreSlim _flushGate = new SemaphoreSlim(1, 1);
 
         // 主索引：sessionId|itemId（保持原有键格式）。
@@ -68,7 +70,9 @@ namespace Emby.Plugins.Lastfm.Playback
             LastfmClient client,
             Func<PluginConfiguration> configuration,
             IApplicationPaths applicationPaths,
-            PendingScrobbleStore pendingStore)
+            PendingScrobbleStore pendingStore,
+            AppleMusicNaming appleNaming,
+            Action<string, string> persistAlias)
         {
             _logger = logger;
             _sessionManager = sessionManager;
@@ -76,6 +80,8 @@ namespace Emby.Plugins.Lastfm.Playback
             _client = client;
             _configuration = configuration;
             _pendingStore = pendingStore;
+            _appleNaming = appleNaming;
+            _persistAlias = persistAlias;
 
             // v3.0 起不再使用旧的字形/候选缓存：启动时若存在直接删除。
             DeleteLegacyScriptCache(applicationPaths);
@@ -622,12 +628,51 @@ namespace Emby.Plugins.Lastfm.Playback
         }
 
         /// <summary>
-        /// v3.0 唯一流程：别名表 → 字形决策 → 三个最终字段。
+        /// v3.1 唯一流程：别名表 → Apple Music 官方名（三级回退）→ 字形决策 → 三个最终字段。
+        /// Apple 命中/未中都会写永久别名表；网络失败不写表，本次用库内名继续。
         /// </summary>
-        private ArtistNamePolicy.ResolvedNames ResolveNames(string artist, string album, string track)
+        private async Task<ArtistNamePolicy.ResolvedNames> ResolveNamesAsync(
+            string artist,
+            string album,
+            string track,
+            CancellationToken cancellationToken)
         {
             var aliases = ArtistNamePolicy.ParseAliases(_configuration()?.ArtistAliases);
-            return ArtistNamePolicy.Resolve(artist, album, track, aliases);
+
+            ArtistNamePolicy.ResolvedNames names;
+            try
+            {
+                names = await ArtistNamePolicy.ResolveAsync(
+                    artist,
+                    album,
+                    track,
+                    aliases,
+                    _appleNaming == null
+                        ? null
+                        : (Func<string, string, CancellationToken, Task<string>>)((a, al, ct) =>
+                            _appleNaming.ResolveAsync(a, al, ct)),
+                    cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                // 解析层已吞异常；这里再兜底，确保本次播放用库内名继续。
+                _logger.ErrorException(LogPrefix + "Artist name resolution failed; using library names.", ex);
+                names = ArtistNamePolicy.ApplyScript(artist, album, track);
+            }
+
+            if (names.PersistAlias && _persistAlias != null)
+            {
+                try
+                {
+                    _persistAlias(names.LibraryArtist, names.AliasValue);
+                }
+                catch (Exception ex)
+                {
+                    _logger.ErrorException(LogPrefix + "Failed to persist the artist alias.", ex);
+                }
+            }
+
+            return names;
         }
 
         /// <summary>v3.0 不再使用旧的字形/候选缓存：启动时若存在直接删除，绝不抛出。</summary>
@@ -662,7 +707,7 @@ namespace Emby.Plugins.Lastfm.Playback
                     return;
                 }
 
-                var names = ResolveNames(artist, album, track);
+                var names = await ResolveNamesAsync(artist, album, track, CancellationToken.None).ConfigureAwait(false);
                 var ok = await _client.UpdateNowPlayingAsync(names.Artist, names.Track, names.Album, durationSeconds, CancellationToken.None).ConfigureAwait(false);
                 if (ok)
                 {
@@ -739,7 +784,8 @@ namespace Emby.Plugins.Lastfm.Playback
         }
 
         /// <summary>
-        /// 按 v3.0 流程（别名表 → 字形决策）处理后提交一条记录；只有被 Last.fm 拒绝才值得进补交队列。
+        /// 按 v3.1 流程（别名表 → Apple 官方名 → 字形决策）处理后提交一条记录；
+        /// 只有被 Last.fm 拒绝才值得进补交队列。
         /// </summary>
         private async Task<ScrobbleSubmitResult> TrySubmitScrobbleAsync(
             string artist,
@@ -754,7 +800,7 @@ namespace Emby.Plugins.Lastfm.Playback
                 return ScrobbleSubmitResult.Skipped;
             }
 
-            var names = ResolveNames(artist, album, track);
+            var names = await ResolveNamesAsync(artist, album, track, cancellationToken).ConfigureAwait(false);
             var ok = await _client.ScrobbleAsync(names.Artist, names.Track, names.Album, timestamp, durationSeconds, cancellationToken).ConfigureAwait(false);
             if (ok)
             {
@@ -847,7 +893,7 @@ namespace Emby.Plugins.Lastfm.Playback
                     ScrobbleSubmitResult result;
                     try
                     {
-                        // 队列里存的是库内原名；重新走 v3.0 的别名/字形流程保持一致。
+                        // 队列里存的是库内原名；重新走 v3.1 的别名/Apple/字形流程保持一致。
                         result = await TrySubmitScrobbleAsync(
                             item.Artist,
                             item.Track,

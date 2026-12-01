@@ -8,11 +8,14 @@
     <ImplicitUsings>disable</ImplicitUsings>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <AssemblyName>ArtistResolutionTests</AssemblyName>
+    <!-- 自测只编译 AppleMusicNaming 的纯函数部分，跳过 Emby 网络依赖（无网络、无 Emby）。 -->
+    <DefineConstants>$(DefineConstants);APPLE_NAMING_TESTS</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup>
     <!-- 直接编译插件里的真实纯函数实现，internal 也可被自测调用。 -->
     <Compile Include="../../src/Lastfm/ArtistNamePolicy.cs" Link="ArtistNamePolicy.cs" />
+    <Compile Include="../../src/Lastfm/AppleMusicNaming.cs" Link="AppleMusicNaming.cs" />
     <Compile Include="../../src/Lastfm/ChineseConverter.cs" Link="ChineseConverter.cs" />
   </ItemGroup>
 

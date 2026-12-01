@@ -1,19 +1,22 @@
 using System;
 using System.Collections.Generic;
-using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace Emby.Plugins.Lastfm
 {
     /// <summary>
-    /// v3.0 唯一流程的纯函数实现：别名表 → 字形决策 → 三个字段的最终提交值。
+    /// v3.1 唯一流程的纯函数实现：别名表 → Apple Music（回调注入）→ 库内名，
+    /// 再按最终歌手名的字形决定专辑/曲名用简体还是繁体。
     ///
-    /// 1) 先查手工别名表（一行 "库内名=提交名"），命中用提交名，未命中用库内原名；
-    /// 2) 按「最终艺术家名」的字形决定三个字段：
-    ///    - 含假名（平假名/片假名/半角假名/々）→ 艺术家、专辑、曲名全部原样；
-    ///    - 含汉字 → 三处全部转繁体（s2t）；
-    ///    - 其它（纯拉丁等）→ 三处全部原样。
+    /// 歌手名永远用 Apple 原文（或别名表原文），不参与字形转换；
+    /// 专辑、曲名跟随歌手字形：
+    ///   - 含假名（平假名/片假名/半角假名/々）→ 原样（"n"）；
+    ///   - 含汉字且为繁体 → 转繁体（"t"）；
+    ///   - 含汉字且为简体 → 转简体（"s"）；
+    ///   - 其它（纯拉丁等）→ 原样（"n"）。
     ///
-    /// 全部为纯函数，不依赖 Emby 类型，便于自测。
+    /// 全部为纯函数，Apple 解析通过委托注入，便于离线自测。
     /// </summary>
     internal static class ArtistNamePolicy
     {
@@ -24,6 +27,15 @@ namespace Emby.Plugins.Lastfm
             public string Album { get; set; }
 
             public string Track { get; set; }
+
+            /// <summary>是否需要把 <see cref="LibraryArtist"/> = <see cref="AliasValue"/> 写入永久别名表。</summary>
+            public bool PersistAlias { get; set; }
+
+            /// <summary>库内艺术家名（别名表的键）。</summary>
+            public string LibraryArtist { get; set; }
+
+            /// <summary>最终艺术家名（别名表的值），Apple 命中时为 Apple 原文。</summary>
+            public string AliasValue { get; set; }
         }
 
         /// <summary>解析别名表文本（忽略空行与 # 注释，按第一个 = 切分）。</summary>
@@ -50,16 +62,17 @@ namespace Emby.Plugins.Lastfm
                 }
 
                 var libraryName = line.Substring(0, separator).Trim();
-                var lastfmName = line.Substring(separator + 1).Trim();
-                if (libraryName.Length > 0 && lastfmName.Length > 0)
+                var submitName = line.Substring(separator + 1).Trim();
+                if (libraryName.Length > 0 && submitName.Length > 0)
                 {
-                    table[libraryName] = lastfmName;
+                    table[libraryName] = submitName;
                 }
             }
 
             return table;
         }
 
+        /// <summary>同步回退：只走「别名表 → 库内名」，供无网络的场景和自测使用。</summary>
         public static ResolvedNames Resolve(string libraryArtist, string album, string track, string aliasText)
         {
             return Resolve(libraryArtist, album, track, ParseAliases(aliasText));
@@ -71,27 +84,96 @@ namespace Emby.Plugins.Lastfm
             string track,
             IDictionary<string, string> aliases)
         {
-            var artist = string.IsNullOrWhiteSpace(libraryArtist) ? string.Empty : libraryArtist.Trim();
+            var artist = Clean(libraryArtist);
             var alias = FindAlias(artist, aliases);
             var finalArtist = string.IsNullOrWhiteSpace(alias) ? artist : alias.Trim();
+            return ApplyScript(finalArtist, album, track);
+        }
 
-            // 假名优先于汉字：日文名（如 遥か）含汉字也不做中文简繁转换。
-            if (ChineseConverter.HasKana(finalArtist))
+        /// <summary>
+        /// v3.1 完整流程：
+        /// 1) 别名表命中 → 用提交名（原样）；
+        /// 2) 未命中 → 调用注入的 Apple 解析器（返回 null 表示网络失败，用库内名且不写表；
+        ///    返回库内名表示 Apple 未命中，写占位；返回其它值表示命中，写映射）；
+        /// 3) 按最终歌手名的字形转换专辑/曲名。
+        /// </summary>
+        public static async Task<ResolvedNames> ResolveAsync(
+            string libraryArtist,
+            string album,
+            string track,
+            IDictionary<string, string> aliases,
+            Func<string, string, CancellationToken, Task<string>> appleResolver,
+            CancellationToken cancellationToken)
+        {
+            var artist = Clean(libraryArtist);
+            var alias = FindAlias(artist, aliases);
+            if (!string.IsNullOrWhiteSpace(alias))
             {
-                return Passthrough(finalArtist, album, track);
+                return ApplyScript(alias.Trim(), album, track);
             }
 
-            if (ChineseConverter.HasHan(finalArtist))
+            string appleName;
+            try
             {
-                return new ResolvedNames
-                {
-                    Artist = ChineseConverter.ToTraditional(finalArtist),
-                    Album = ChineseConverter.ToTraditional(album),
-                    Track = ChineseConverter.ToTraditional(track)
-                };
+                appleName = appleResolver == null || artist.Length == 0
+                    ? null
+                    : await appleResolver(artist, album, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // AppleMusicNaming 自己已吞掉异常；这里再兜一层，绝不阻塞播放。
+                appleName = null;
             }
 
-            return Passthrough(finalArtist, album, track);
+            if (appleName == null)
+            {
+                // 网络失败/超时/限流：用库内原名，本次不写表，下次重试。
+                return ApplyScript(artist, album, track);
+            }
+
+            var finalArtist = string.IsNullOrWhiteSpace(appleName) ? artist : appleName.Trim();
+            var names = ApplyScript(finalArtist, album, track);
+            names.PersistAlias = true;
+            names.LibraryArtist = artist;
+            names.AliasValue = finalArtist;
+            return names;
+        }
+
+        /// <summary>按最终歌手名生成三个字段的最终值（艺术家本身不改写）。</summary>
+        public static ResolvedNames ApplyScript(string artist, string album, string track)
+        {
+            var script = DecideAlbumScript(artist);
+            return new ResolvedNames
+            {
+                Artist = artist,
+                Album = Convert(album, script),
+                Track = Convert(track, script)
+            };
+        }
+
+        /// <summary>
+        /// 专辑/曲名该用哪种字形：
+        /// "t" 繁体（s2t）、"s" 简体（t2s）、"n" 原样（假名、拉丁或空）。
+        /// 歌手名本身永远不改写，只决定专辑/曲名的转换方向。
+        /// </summary>
+        public static string DecideAlbumScript(string artistName)
+        {
+            if (string.IsNullOrWhiteSpace(artistName))
+            {
+                return "n";
+            }
+
+            if (ChineseConverter.HasKana(artistName))
+            {
+                return "n";
+            }
+
+            if (!ChineseConverter.HasHan(artistName))
+            {
+                return "n";
+            }
+
+            return ChineseConverter.IsTraditional(artistName) ? "t" : "s";
         }
 
         /// <summary>查找别名：先精确（忽略大小写），再忽略空白/标点/括号内容后的归一化匹配。</summary>
@@ -108,7 +190,7 @@ namespace Emby.Plugins.Lastfm
                 return direct;
             }
 
-            var normalized = Normalize(artist);
+            var normalized = AppleMusicNaming.Normalize(artist);
             if (normalized.Length == 0)
             {
                 return null;
@@ -117,7 +199,7 @@ namespace Emby.Plugins.Lastfm
             foreach (var pair in aliases)
             {
                 if (!string.IsNullOrEmpty(pair.Value)
-                    && string.Equals(Normalize(pair.Key), normalized, StringComparison.Ordinal))
+                    && string.Equals(AppleMusicNaming.Normalize(pair.Key), normalized, StringComparison.Ordinal))
                 {
                     return pair.Value;
                 }
@@ -126,61 +208,29 @@ namespace Emby.Plugins.Lastfm
             return null;
         }
 
-        private static ResolvedNames Passthrough(string artist, string album, string track)
-        {
-            return new ResolvedNames
-            {
-                Artist = artist,
-                Album = album,
-                Track = track
-            };
-        }
-
-        /// <summary>忽略大小写、空白、标点与括号内容后的比较键（不做简繁转换）。</summary>
-        internal static string Normalize(string value)
+        private static string Convert(string value, string script)
         {
             if (string.IsNullOrEmpty(value))
             {
-                return string.Empty;
+                return value;
             }
 
-            var builder = new StringBuilder(value.Length);
-            var depth = 0;
-            foreach (var ch in value.ToLowerInvariant())
+            if (string.Equals(script, "t", StringComparison.Ordinal))
             {
-                if (IsOpenBracket(ch))
-                {
-                    depth++;
-                    continue;
-                }
-
-                if (IsCloseBracket(ch))
-                {
-                    if (depth > 0)
-                    {
-                        depth--;
-                    }
-
-                    continue;
-                }
-
-                if (depth == 0 && char.IsLetterOrDigit(ch))
-                {
-                    builder.Append(ch);
-                }
+                return ChineseConverter.ToTraditional(value);
             }
 
-            return builder.ToString();
+            if (string.Equals(script, "s", StringComparison.Ordinal))
+            {
+                return ChineseConverter.ToSimplified(value);
+            }
+
+            return value;
         }
 
-        private static bool IsOpenBracket(char ch)
+        private static string Clean(string value)
         {
-            return ch == '(' || ch == '（' || ch == '[' || ch == '【' || ch == '{' || ch == '｛';
-        }
-
-        private static bool IsCloseBracket(char ch)
-        {
-            return ch == ')' || ch == '）' || ch == ']' || ch == '】' || ch == '}' || ch == '｝';
+            return string.IsNullOrWhiteSpace(value) ? string.Empty : value.Trim();
         }
     }
 }

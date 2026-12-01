@@ -36,6 +36,7 @@ namespace Emby.Plugins.Lastfm
 
         private PluginConfiguration _configuration;
         private readonly ScrobblerService _scrobbler;
+        private readonly object _aliasLock = new object();
 
         public Plugin(
             IApplicationPaths applicationPaths,
@@ -54,7 +55,17 @@ namespace Emby.Plugins.Lastfm
 
             var client = new LastfmClient(httpClient, jsonSerializer, _logger, () => _configuration);
             var pendingStore = new PendingScrobbleStore(_logger, applicationPaths);
-            _scrobbler = new ScrobblerService(_logger, sessionManager, userDataManager, client, () => _configuration, applicationPaths, pendingStore);
+            var appleNaming = new AppleMusicNaming(httpClient, jsonSerializer, _logger);
+            _scrobbler = new ScrobblerService(
+                _logger,
+                sessionManager,
+                userDataManager,
+                client,
+                () => _configuration,
+                applicationPaths,
+                pendingStore,
+                appleNaming,
+                PersistArtistAlias);
 
             _logger.Info(LogPrefix + "Plugin loaded. Now playing=" +
                          (_configuration.EnableNowPlaying ? "on" : "off") + ", scrobbling=" +
@@ -67,7 +78,7 @@ namespace Emby.Plugins.Lastfm
 
         public override string Name => "Last.fm Scrobbler";
 
-        public override string Description => "Reports now-playing information and scrobbles to Last.fm, with Last.fm artist-name resolution for the Emby music library.";
+        public override string Description => "Reports now-playing information and scrobbles to Last.fm, using Apple Music official artist names and glyph-matched album/track names.";
 
         public Type ConfigurationType => typeof(PluginConfiguration);
 
@@ -86,8 +97,11 @@ namespace Emby.Plugins.Lastfm
                 return;
             }
 
-            _configuration = updated;
-            SaveConfiguration();
+            lock (_aliasLock)
+            {
+                _configuration = updated;
+                SaveConfiguration();
+            }
 
             var handler = ConfigurationUpdated;
             if (handler != null)
@@ -103,6 +117,55 @@ namespace Emby.Plugins.Lastfm
             }
 
             _logger.Info(LogPrefix + "Configuration updated.");
+        }
+
+        /// <summary>
+        /// v3.1：把 Apple Music 解析结果写入永久别名表（不覆盖已有条目）。
+        /// Apple 命中写「库内名=Apple 名」，未命中写「库内名=库内名」占位；
+        /// 网络失败时 ScrobblerService 不会调用本方法。
+        /// </summary>
+        internal void PersistArtistAlias(string libraryName, string submitName)
+        {
+            if (string.IsNullOrWhiteSpace(libraryName) || string.IsNullOrWhiteSpace(submitName))
+            {
+                return;
+            }
+
+            try
+            {
+                lock (_aliasLock)
+                {
+                    var configuration = _configuration;
+                    if (configuration == null)
+                    {
+                        return;
+                    }
+
+                    var current = configuration.ArtistAliases ?? string.Empty;
+                    var aliases = ArtistNamePolicy.ParseAliases(current);
+                    if (ArtistNamePolicy.FindAlias(libraryName, aliases) != null)
+                    {
+                        // 已有别名（手工或上次写入）：手工条目优先，不重复追加。
+                        return;
+                    }
+
+                    var builder = new StringBuilder(current.TrimEnd('\r', '\n'));
+                    if (builder.Length > 0)
+                    {
+                        builder.Append(Environment.NewLine);
+                    }
+
+                    builder.Append(libraryName.Trim()).Append('=').Append(submitName.Trim());
+                    configuration.ArtistAliases = builder.ToString();
+                    SaveConfiguration();
+                    _logger.Info(LogPrefix + "Artist alias persisted: '" + libraryName.Trim() +
+                                 "' = '" + submitName.Trim() + "'.");
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.ErrorException(LogPrefix + "Could not persist the artist alias for '" + libraryName + "'.", ex);
+            }
         }
 
         public void SetStartupInfo(Action<string> directoryCreateFn)

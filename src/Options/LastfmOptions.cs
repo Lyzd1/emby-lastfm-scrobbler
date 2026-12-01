@@ -14,7 +14,7 @@ namespace Emby.Plugins.Lastfm.Options
     {
         public override string EditorTitle => "Last.fm 记录";
 
-        public override string EditorDescription => "v3.0 极简模式：别名表 → 字形决策 → 提交。";
+        public override string EditorDescription => "v3.1 Apple Music 官方名：别名表 → Apple（三级回退）→ 库内名，专辑/曲名跟随歌手字形。";
 
         /// <summary>
         /// 只读字段也要出现在表单里：Getter-only 属性会被 TypeDescriptor 标为
@@ -34,8 +34,8 @@ namespace Emby.Plugins.Lastfm.Options
         [Description("当前版本的匹配规则说明，不可编辑。")]
         [EditMultiline(4)]
         public string ModeNotice =>
-            "Last.fm 读接口需 Pro（2026-12-01 起），当前为极简模式 v3.0：中文统一按繁体提交，" +
-            "非中文原样；不再做听众择优与封面验证。Pro 恢复后可回退 v2.0.0-cover。";
+            "Last.fm 读接口需 Pro（2026-12-01 起），当前 v3.1：歌手名以 Apple Music 官方名为准，" +
+            "专辑与曲名跟随歌手字形。Pro 恢复后可回退 v2.0.0-cover。";
 
         [DisplayName("API Key")]
         [Description("Last.fm 应用的 API Key。")]
@@ -81,7 +81,7 @@ namespace Emby.Plugins.Lastfm.Options
         public int PendingTimeoutMinutes { get; set; } = 10;
 
         [DisplayName("艺术家别名表")]
-        [Description("每行一条「库内名=提交名」，例如 藤井风=Fujii Kaze。命中则用提交名，未命中用库内原名；之后按最终名的字形决定：含假名或非中文原样，含汉字则艺术家、专辑、曲名全部转繁体。")]
+        [Description("每行一条「库内名=提交名」，手工维护；未命中时自动查询 Apple Music 并写回本表（未命中也会写占位）。歌手名用 Apple 原文，专辑与曲名按最终歌手名的字形转换：繁体→s2t、简体→t2s、拉丁/假名→原样。")]
         [EditMultiline(8)]
         public string ArtistAliases { get; set; } = string.Empty;
     }

@@ -29,8 +29,9 @@ namespace Emby.Plugins.Lastfm
         public int PendingTimeoutMinutes { get; set; } = 10;
 
         /// <summary>
-        /// Multi-line alias table, "<c>library artist=Last.fm artist</c>" per line.
-        /// 命中则用提交名，未命中用库内原名；之后按最终名的字形决定简繁。
+        /// Multi-line alias table, "<c>library artist=submit artist</c>" per line.
+        /// 命中则直接用提交名；未命中时查询 Apple Music 官方名并写回本表
+        /// （未命中写占位，网络失败不写）。专辑/曲名按最终歌手名的字形转换。
         /// </summary>
         public string ArtistAliases { get; set; } = string.Empty;
     }
