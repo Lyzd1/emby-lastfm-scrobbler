@@ -96,9 +96,11 @@ namespace Emby.Plugins.Lastfm
                     return chosen;
                 }
 
-                // C：Apple 明确没有匹配项，返回库内名（写占位，避免每首歌重查）。
-                _logger?.Debug(LogPrefix + "Apple Music has no match for '" + libraryArtist + "'; keeping library name.");
-                return libraryArtist;
+                // C：Apple 明确没有匹配项 → 中文默认转繁体，其它原样（写回别名表，下次 0 请求）。
+                var fallback = DefaultForUnmatched(libraryArtist);
+                _logger?.Debug(LogPrefix + "Apple Music has no match for '" + libraryArtist + "'; default name '" +
+                               fallback + "'.");
+                return fallback;
             }
             catch (OperationCanceledException)
             {
@@ -404,6 +406,24 @@ namespace Emby.Plugins.Lastfm
         /// 明确不用：歌手条目里与库内名字符完全相同的结果去覆盖专辑条目的跨语言官方名
         /// （Apple 存在「优里」「森谷優里」这类重复/无关条目）。
         /// </summary>
+        /// <remarks>C 级兜底（见 DefaultForUnmatched）：都查不到时中文转繁体、假名与拉丁原样。</remarks>
+        internal static string DefaultForUnmatched(string libraryArtist)
+        {
+            var value = (libraryArtist ?? string.Empty).Trim();
+            if (value.Length == 0)
+            {
+                return value;
+            }
+
+            if (ChineseConverter.HasKana(value) || !ChineseConverter.HasHan(value))
+            {
+                return value;
+            }
+
+            var traditional = ChineseConverter.ToTraditional(value);
+            return string.IsNullOrWhiteSpace(traditional) ? value : traditional;
+        }
+
         internal static string ChooseName(string albumArtist, string exactArtist, string libraryArtist)
         {
             var library = (libraryArtist ?? string.Empty).Trim();

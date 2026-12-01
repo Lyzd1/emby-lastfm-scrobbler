@@ -34,6 +34,7 @@ namespace ArtistResolutionTests
             TestAliasHitSkipsApple();
             TestShortNameNotStolen();
             TestChooseName();
+            TestDefaultForUnmatched();
 
             Console.WriteLine(_failures == 0
                 ? "ALL TESTS PASSED"
@@ -260,6 +261,16 @@ namespace ArtistResolutionTests
             return ArtistNamePolicy.ResolveAsync(
                     libraryArtist, album, track, new Dictionary<string, string>(), resolver, CancellationToken.None)
                 .GetAwaiter().GetResult();
+        }
+
+        private static void TestDefaultForUnmatched()
+        {
+            Check(AppleMusicNaming.DefaultForUnmatched("某冷门歌手") == "某冷門歌手",
+                "fallback: 中文默认转繁体");
+            Check(AppleMusicNaming.DefaultForUnmatched("Aimer") == "Aimer",
+                "fallback: 拉丁原样");
+            Check(AppleMusicNaming.DefaultForUnmatched("遥か") == "遥か",
+                "fallback: 含假名原样（不转 遙か）");
         }
 
         private static void TestChooseName()
