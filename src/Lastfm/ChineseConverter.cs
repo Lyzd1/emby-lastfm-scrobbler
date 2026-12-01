@@ -37,6 +37,29 @@ namespace Emby.Plugins.Lastfm
             return false;
         }
 
+        /// <summary>是否包含假名/日文特有符号（出现即判定为日文，不做简繁转换）。</summary>
+        public static bool HasKana(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return false;
+            }
+
+            foreach (var ch in text)
+            {
+                // 平假名、片假名（含长音符 ー、中点 ・）、半角片假名、叠字符 々
+                if ((ch >= '\u3040' && ch <= '\u309f')
+                    || (ch >= '\u30a0' && ch <= '\u30ff')
+                    || (ch >= '\uff66' && ch <= '\uff9d')
+                    || ch == '\u3005')
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         /// <summary>是否包含繁体字（以 OpenCC 繁→简表为判据）。</summary>
         public static bool IsTraditional(string text)
         {

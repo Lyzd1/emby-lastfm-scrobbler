@@ -1,5 +1,7 @@
 using System.ComponentModel;
 using Emby.Web.GenericEdit;
+using Emby.Web.GenericEdit.Factory;
+
 using MediaBrowser.Model.Attributes;
 
 namespace Emby.Plugins.Lastfm.Options
@@ -13,6 +15,32 @@ namespace Emby.Plugins.Lastfm.Options
         public override string EditorTitle => "Last.fm 记录";
 
         public override string EditorDescription => "播放时向 Last.fm 上报「正在听」，听完后提交记录；中文歌手自动使用繁体条目。";
+
+        /// <summary>
+        /// 只读字段也要出现在表单里：Getter-only 属性会被 TypeDescriptor 标为
+        /// IsReadOnly，只有开启 IncludeReadOnly 才会渲染成不可编辑的文本框。
+        /// </summary>
+        protected override EditorBuildOptions GetEditorBuildOptions()
+        {
+            var options = base.GetEditorBuildOptions();
+            options.IncludeReadOnly = true;
+            return options;
+        }
+
+        /// <summary>
+        /// 只读展示：待补交记录数量与最近 5 条。没有 setter，保存时不会被改写。
+        /// </summary>
+        [DisplayName("待补交记录")]
+        [Description("提交失败后已存盘、等待自动补交的记录（最近 5 条）。只读展示，重启后仍会保留。")]
+        [EditMultiline(7)]
+        public string PendingScrobblesPreview
+        {
+            get
+            {
+                var plugin = Plugin.Instance;
+                return plugin != null ? plugin.GetPendingScrobblesPreview() : "待补交记录：0 条";
+            }
+        }
 
         [DisplayName("API Key")]
         [Description("Last.fm 应用的 API Key。")]
@@ -57,14 +85,14 @@ namespace Emby.Plugins.Lastfm.Options
         [MaxValue(120)]
         public int PendingTimeoutMinutes { get; set; } = 10;
 
-        [DisplayName("强制字形表")]
-        [Description("每行一条「艺术家=简体」或「艺术家=繁体」，用于覆盖自动判断（自动判断只看当次播放的那张专辑）。")]
-        [EditMultiline(6)]
-        public string ScriptOverrides { get; set; } = string.Empty;
-
         [DisplayName("艺术家别名表")]
-        [Description("每行一条「库内名=Last.fm 名」，例如 优里=Yuuri。中文名默认自动转繁体；跨语言别名解析成功后会自动追加到这里。")]
+        [Description("每行一条「库内名=Last.fm 名」，例如 优里=Yuuri。手工行优先级最高；仅 MusicBrainz 成功的解析结果会自动追加到这里（含纯繁简规范化结果）。")]
         [EditMultiline(8)]
         public string ArtistAliases { get; set; } = string.Empty;
+
+        [DisplayName("临时别名表")]
+        [Description("MusicBrainz 不可用（3 次重试失败）时自动写入的兜底解析结果，每行「库内名=提交名 | yyyy-MM-dd HH:mm」。7 小时后自动失效并重新请求 MusicBrainz；不需要的行可整行删除。临时结论永远不会写入上方别名表。")]
+        [EditMultiline(6)]
+        public string TempAliases { get; set; } = string.Empty;
     }
 }

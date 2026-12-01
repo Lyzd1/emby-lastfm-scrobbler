@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AssemblyName>PendingScrobbleStoreTests</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 直接编译插件里的真实实现，internal 纯函数即可被自测调用。 -->
+    <Compile Include="../../src/Lastfm/PendingScrobbleStore.cs" Link="PendingScrobbleStore.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="MediaBrowser.Model">
+      <HintPath>../../.nuget/mediabrowser.common/4.9.1.90/lib/netstandard2.0/MediaBrowser.Model.dll</HintPath>
+    </Reference>
+    <Reference Include="MediaBrowser.Common">
+      <HintPath>../../.nuget/mediabrowser.common/4.9.1.90/lib/netstandard2.0/MediaBrowser.Common.dll</HintPath>
+    </Reference>
+    <Reference Include="Emby.Media.Model">
+      <HintPath>../../.nuget/mediabrowser.common/4.9.1.90/lib/netstandard2.0/Emby.Media.Model.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+
+</Project>

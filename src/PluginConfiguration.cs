@@ -7,17 +7,6 @@ namespace Emby.Plugins.Lastfm
     /// </summary>
     public class PluginConfiguration : BasePluginConfiguration
     {
-        /// <summary>
-        /// Default artist alias table applied when a fresh configuration is created.
-        /// Format: one "library name=Last.fm name" mapping per line.
-        /// </summary>
-        public const string DefaultAliases =
-            "优里=Yuuri\n" +
-            "藤井风=Fujii Kaze\n" +
-            "아이유=IU\n" +
-            "우기=YUQI\n" +
-            "JJ Lin (林俊杰)=林俊杰";
-
         public string ApiKey { get; set; } = string.Empty;
 
         public string ApiSecret { get; set; } = string.Empty;
@@ -34,8 +23,6 @@ namespace Emby.Plugins.Lastfm
 
         public int ScrobblePercent { get; set; } = 90;
 
-        public int ScrobbleAfterSeconds { get; set; } = 240;
-
         /// <summary>
         /// 待提交状态超过该分钟数仍未完成，则直接丢弃（不补交）。默认 10 分钟。
         /// </summary>
@@ -44,11 +31,12 @@ namespace Emby.Plugins.Lastfm
         /// <summary>
         /// Multi-line alias table, "<c>library artist=Last.fm artist</c>" per line.
         /// </summary>
-        public string ArtistAliases { get; set; } = DefaultAliases;
+        public string ArtistAliases { get; set; } = string.Empty;
 
         /// <summary>
-        /// 强制字形表：每行 "<艺术家>=简体" 或 "<艺术家>=繁体"，优先级高于自动判断。
+        /// 临时别名表：当次 MusicBrainz 不可用时的兜底结论，每行
+        /// "<库内名>=<提交名> | <yyyy-MM-dd HH:mm 过期时间(本地时间)>"
         /// </summary>
-        public string ScriptOverrides { get; set; } = string.Empty;
+        public string TempAliases { get; set; } = string.Empty;
     }
 }

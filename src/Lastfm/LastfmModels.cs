@@ -59,10 +59,14 @@ namespace Emby.Plugins.Lastfm.Lastfm
         public string name { get; set; }
 
         public LastfmArtistStats stats { get; set; }
+
+        public LastfmImage[] image { get; set; }
     }
 
     public sealed class LastfmArtistStats
     {
         public string listeners { get; set; }
+
+        public string playcount { get; set; }
     }
 }

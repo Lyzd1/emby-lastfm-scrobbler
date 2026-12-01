@@ -12,7 +12,7 @@ namespace Emby.Plugins.Lastfm.Options
     /// </summary>
     internal sealed class LastfmPageView : IPluginPageView
     {
-        private readonly LastfmOptions _options;
+        private LastfmOptions _options;
 
         public LastfmPageView(string pluginId)
         {
@@ -53,6 +53,17 @@ namespace Emby.Plugins.Lastfm.Options
         public Task<IPluginUIView> OnSaveCommand(string itemId, string commandId, string data)
         {
             var plugin = Plugin.Instance;
+            if (plugin != null)
+            {
+                // 浏览器提交的表单内容在 data 里；必须用它覆盖页面打开时的快照，
+                // 否则保存等于把旧值再写一遍（删掉的别名会“复活”）。
+                var applied = TryApplyPostedData(plugin, data);
+                plugin.Log("Save command received: dataLength=" +
+                           (data == null ? 0 : data.Length) +
+                           ", optionsAliasesLength=" +
+                           (_options.ArtistAliases == null ? 0 : _options.ArtistAliases.Length) +
+                           ", postedDataApplied=" + applied);
+            }
             var configuration = plugin != null ? plugin.ConfigurationInternal : null;
             if (configuration != null)
             {
@@ -66,13 +77,43 @@ namespace Emby.Plugins.Lastfm.Options
                 configuration.ScrobblePercent = _options.ScrobblePercent;
                 configuration.PendingTimeoutMinutes = _options.PendingTimeoutMinutes;
                 configuration.ArtistAliases = _options.ArtistAliases;
-                configuration.ScriptOverrides = _options.ScriptOverrides;
+                configuration.TempAliases = _options.TempAliases;
 
                 plugin.UpdateConfiguration(configuration);
             }
 
             RaiseUIViewInfoChanged();
             return Task.FromResult<IPluginUIView>(this);
+        }
+
+        /// <summary>
+        /// 用浏览器提交的表单内容覆盖内存快照。Emby 原生页保存时把编辑后的对象
+        /// 序列化在 data 里，若忽略它，写回的就是页面加载时的旧值。
+        /// </summary>
+        private bool TryApplyPostedData(Plugin plugin, string data)
+        {
+            if (string.IsNullOrWhiteSpace(data) ||
+                data.IndexOf("\"ArtistAliases\"", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                return false;
+            }
+
+            try
+            {
+                var posted = plugin.JsonSerializerInternal.DeserializeFromString<LastfmOptions>(data);
+                if (posted == null)
+                {
+                    return false;
+                }
+
+                _options = posted;
+                ContentData = _options;
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
         }
 
         private void RaiseUIViewInfoChanged()
@@ -93,11 +134,12 @@ namespace Emby.Plugins.Lastfm.Options
         private static LastfmOptions BuildOptions()
         {
             var plugin = Plugin.Instance;
+
+            // 展示前先清掉临时别名表里的过期行，配置页不会残留失效条目。
+            plugin?.PruneTempAliases();
+
             var configuration = plugin != null ? plugin.ConfigurationInternal : null;
-            var options = new LastfmOptions
-            {
-                ArtistAliases = PluginConfiguration.DefaultAliases
-            };
+            var options = new LastfmOptions();
 
             if (configuration != null)
             {
@@ -114,12 +156,10 @@ namespace Emby.Plugins.Lastfm.Options
                     options.PendingTimeoutMinutes = configuration.PendingTimeoutMinutes;
                 }
 
-                if (!string.IsNullOrWhiteSpace(configuration.ArtistAliases))
-                {
-                    options.ArtistAliases = configuration.ArtistAliases;
-                }
+                // 空字符串就是用户的最终选择（例如清空后做对照实验），不得回填默认值。
+                options.ArtistAliases = configuration.ArtistAliases ?? string.Empty;
 
-                options.ScriptOverrides = configuration.ScriptOverrides;
+                options.TempAliases = configuration.TempAliases ?? string.Empty;
             }
 
             return options;

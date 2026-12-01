@@ -23,6 +23,7 @@ namespace Emby.Plugins.Lastfm.Lastfm
     {
         private const string ApiBaseUrl = "https://ws.audioscrobbler.com/2.0/";
         private const int TimeoutMs = 15000;
+        private const int MaxAttempts = 3;
         private const string LogPrefix = "[LastFM] ";
 
         private readonly IHttpClient _httpClient;
@@ -38,12 +39,12 @@ namespace Emby.Plugins.Lastfm.Lastfm
             _configuration = configuration;
         }
 
-        public async Task<LastfmArtistInfo> GetArtistInfoAsync(string artist, CancellationToken cancellationToken)
+        public async Task<LastfmArtistInfo> GetArtistInfoAsync(string artist, CancellationToken cancellationToken, bool autocorrect = true)
         {
             var parameters = new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["artist"] = artist,
-                ["autocorrect"] = "1"
+                ["autocorrect"] = autocorrect ? "1" : "0"
             };
 
             var response = await SendReadAsync("artist.getinfo", parameters, cancellationToken).ConfigureAwait(false);
@@ -152,24 +153,39 @@ namespace Emby.Plugins.Lastfm.Lastfm
                 LogRequest = false
             };
 
-            try
+            for (var attempt = 1; attempt <= MaxAttempts; attempt++)
             {
-                using (var response = await _httpClient.SendAsync(options, "GET").ConfigureAwait(false))
+                try
                 {
-                    var body = await ReadBodyAsync(response).ConfigureAwait(false);
-                    return InterpretResponse(response, body, method);
+                    using (var response = await _httpClient.SendAsync(options, "GET").ConfigureAwait(false))
+                    {
+                        var body = await ReadBodyAsync(response).ConfigureAwait(false);
+                        // API 层错误（返回 error 字段）不重试，直接返回 null。
+                        return InterpretResponse(response, body, method);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    _logger.Debug(LogPrefix + method + " was cancelled.");
+                    return null;
+                }
+                catch (Exception ex)
+                {
+                    if (attempt >= MaxAttempts || cancellationToken.IsCancellationRequested)
+                    {
+                        _logger.ErrorException(LogPrefix + "Last.fm request '" + method + "' failed after " +
+                                               attempt.ToString(CultureInfo.InvariantCulture) + " attempt(s).", ex);
+                        return null;
+                    }
+
+                    _logger.Info(LogPrefix + "Last.fm request '" + method + "' attempt " +
+                                 attempt.ToString(CultureInfo.InvariantCulture) + " failed (" + ex.Message +
+                                 "); retrying in " + BackoffReadMs(attempt).ToString(CultureInfo.InvariantCulture) + "ms.");
+                    await Task.Delay(BackoffReadMs(attempt), cancellationToken).ConfigureAwait(false);
                 }
             }
-            catch (OperationCanceledException)
-            {
-                _logger.Debug(LogPrefix + method + " was cancelled.");
-                return null;
-            }
-            catch (Exception ex)
-            {
-                _logger.ErrorException(LogPrefix + "Last.fm request '" + method + "' failed.", ex);
-                return null;
-            }
+
+            return null;
         }
 
         private async Task<bool> SendWriteAsync(string method, IDictionary<string, string> parameters, CancellationToken cancellationToken)
@@ -199,39 +215,69 @@ namespace Emby.Plugins.Lastfm.Lastfm
             form["api_sig"] = ComputeSignature(form, config.ApiSecret);
             form["format"] = "json";
 
-            try
+            for (var attempt = 1; attempt <= MaxAttempts; attempt++)
             {
-                using (var content = new FormUrlEncodedContent(form.Select(p => new KeyValuePair<string, string>(p.Key, p.Value ?? string.Empty))))
+                try
                 {
-                    var options = new HttpRequestOptions
+                    using (var content = new FormUrlEncodedContent(form.Select(p => new KeyValuePair<string, string>(p.Key, p.Value ?? string.Empty))))
                     {
-                        Url = ApiBaseUrl,
-                        RequestHttpContent = content,
-                        TimeoutMs = TimeoutMs,
-                        CancellationToken = cancellationToken,
-                        EnableHttpCompression = true,
-                        LogErrors = false,
-                        LogRequest = false
-                    };
+                        var options = new HttpRequestOptions
+                        {
+                            Url = ApiBaseUrl,
+                            RequestHttpContent = content,
+                            TimeoutMs = TimeoutMs,
+                            CancellationToken = cancellationToken,
+                            EnableHttpCompression = true,
+                            LogErrors = false,
+                            LogRequest = false
+                        };
 
-                    using (var response = await _httpClient.SendAsync(options, "POST").ConfigureAwait(false))
-                    {
-                        var body = await ReadBodyAsync(response).ConfigureAwait(false);
-                        var parsed = InterpretResponse(response, body, method);
-                        return parsed != null;
+                        using (var response = await _httpClient.SendAsync(options, "POST").ConfigureAwait(false))
+                        {
+                            var body = await ReadBodyAsync(response).ConfigureAwait(false);
+                            var parsed = InterpretResponse(response, body, method);
+                            return parsed != null;
+                        }
                     }
                 }
+                catch (OperationCanceledException)
+                {
+                    _logger.Debug(LogPrefix + method + " was cancelled.");
+                    return false;
+                }
+                catch (Exception ex)
+                {
+                    if (attempt >= MaxAttempts || cancellationToken.IsCancellationRequested)
+                    {
+                        _logger.ErrorException(LogPrefix + "Last.fm request '" + method + "' failed after " +
+                                               attempt.ToString(CultureInfo.InvariantCulture) + " attempt(s).", ex);
+                        return false;
+                    }
+
+                    _logger.Info(LogPrefix + "Last.fm request '" + method + "' attempt " +
+                                 attempt.ToString(CultureInfo.InvariantCulture) + " failed (" + ex.Message +
+                                 "); retrying in " + BackoffWriteMs(attempt).ToString(CultureInfo.InvariantCulture) + "ms.");
+                    await Task.Delay(BackoffWriteMs(attempt), cancellationToken).ConfigureAwait(false);
+                }
             }
-            catch (OperationCanceledException)
-            {
-                _logger.Debug(LogPrefix + method + " was cancelled.");
-                return false;
-            }
-            catch (Exception ex)
-            {
-                _logger.ErrorException(LogPrefix + "Last.fm request '" + method + "' failed.", ex);
-                return false;
-            }
+
+            return false;
+        }
+
+        /// <summary>读接口（getinfo/search）的退避：1s、2s。</summary>
+        private static int BackoffReadMs(int attempt)
+        {
+            return attempt <= 1 ? 1000 : 2000;
+        }
+
+        /// <summary>
+        /// 写接口（now playing/scrobble）的退避：2s、5s。
+        /// Emby 某次超时后会把 host 标记为失败并在数秒内直接取消新请求，
+        /// 1s/2s 的重试会白白撞在冷却期上。
+        /// </summary>
+        private static int BackoffWriteMs(int attempt)
+        {
+            return attempt <= 1 ? 2000 : 5000;
         }
 
         private LastfmApiResponse InterpretResponse(HttpResponseInfo response, string body, string method)
