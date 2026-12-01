@@ -42,6 +42,9 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="../resources/configPage.html">
+      <LogicalName>Emby.Plugins.Lastfm.configPage.html</LogicalName>
+    </EmbeddedResource>
     <EmbeddedResource Include="../resources/s2t.txt">
       <LogicalName>s2t.txt</LogicalName>
     </EmbeddedResource>

@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Last.fm 记录</title>
+</head>
+<body>
+<div id="lastfmConfigPage" class="page configurationPage" style="padding:1em 0;">
+
+    <!-- ===== 顶部：别名表 + 保存（常驻可见） ===== -->
+    <div class="stickyTop" style="position:sticky;top:0;z-index:5;background:#fff;padding-bottom:.6em;border-bottom:1px solid #e0e0e0;margin-bottom:1em;">
+        <h2 style="margin:.2em 0 .4em;">艺术家别名表</h2>
+        <textarea id="artistAliases" rows="9" spellcheck="false"
+                  style="width:100%;box-sizing:border-box;font-family:Consolas,Menlo,monospace;font-size:14px;line-height:1.5;padding:8px;border:2px solid #4caf50;border-radius:6px;resize:vertical;"></textarea>
+        <div style="display:flex;align-items:center;gap:12px;margin-top:.5em;">
+            <button id="btnSave" class="raised button-submit" style="min-width:180px;font-weight:bold;">保存</button>
+            <span id="saveStatus" style="color:#4caf50;font-size:13px;"></span>
+        </div>
+        <div class="fieldDescription" style="margin-top:.4em;color:#777;font-size:12px;line-height:1.6;">
+            每行一条「库内名=提交名」，手工维护；未命中时自动查询 Apple Music 并写回本表（未命中也会写占位）。<br>
+            歌手名用 Apple 原文，专辑与曲名按最终歌手名的字形转换：繁体→s2t、简体→t2s、拉丁/假名→原样。
+        </div>
+    </div>
+
+    <!-- ===== 其余设置 ===== -->
+    <div class="verticalSection">
+        <h2>凭据</h2>
+        <div class="inputContainer">
+            <label class="inputLabel inputLabelUnfocused" for="apiKey">API Key</label>
+            <input id="apiKey" type="text" is="emby-input" autocomplete="off" />
+        </div>
+        <div class="inputContainer">
+            <label class="inputLabel inputLabelUnfocused" for="apiSecret">API Secret</label>
+            <input id="apiSecret" type="password" is="emby-input" autocomplete="off" />
+        </div>
+        <div class="inputContainer">
+            <label class="inputLabel inputLabelUnfocused" for="sessionKey">Session Key</label>
+            <input id="sessionKey" type="password" is="emby-input" autocomplete="off" />
+        </div>
+        <div class="inputContainer">
+            <label class="inputLabel inputLabelUnfocused" for="username">Last.fm 用户名</label>
+            <input id="username" type="text" is="emby-input" autocomplete="off" />
+        </div>
+    </div>
+
+    <div class="verticalSection">
+        <h2>上报</h2>
+        <label class="checkboxContainer">
+            <input id="enableNowPlaying" type="checkbox" is="emby-checkbox" />
+            <span>上报「正在听」（now playing）</span>
+        </label>
+        <label class="checkboxContainer">
+            <input id="enableScrobbling" type="checkbox" is="emby-checkbox" />
+            <span>提交播放记录（scrobble）</span>
+        </label>
+        <div class="inputContainer">
+            <label class="inputLabel inputLabelUnfocused" for="minScrobbleSeconds">最少播放秒数</label>
+            <input id="minScrobbleSeconds" type="number" min="1" is="emby-input" />
+            <div class="fieldDescription">与「播放百分比」两者取较大值作为提交门槛。</div>
+        </div>
+        <div class="inputContainer">
+            <label class="inputLabel inputLabelUnfocused" for="scrobblePercent">播放百分比(%)</label>
+            <input id="scrobblePercent" type="number" min="1" max="100" is="emby-input" />
+        </div>
+        <div class="inputContainer">
+            <label class="inputLabel inputLabelUnfocused" for="pendingTimeoutMinutes">待补交记录保留分钟</label>
+            <input id="pendingTimeoutMinutes" type="number" min="1" is="emby-input" />
+            <div class="fieldDescription">提交失败时暂存的记录，超过该时间后不再补交。</div>
+        </div>
+    </div>
+
+    <div class="verticalSection">
+        <div class="fieldDescription" style="color:#888;font-size:12px;line-height:1.6;">
+            Last.fm 读接口需 Pro 订阅（2026-12-01 起），当前版本：歌手名以 Apple Music 官方名为准，
+            专辑与曲名跟随歌手字形；Apple 查不到时中文默认转繁体。Pro 恢复后可回退 v2.0.0-cover。
+        </div>
+        <button id="btnSaveBottom" class="raised button-submit" style="margin-top:1em;min-width:180px;">保存</button>
+        <span id="saveStatusBottom" style="margin-left:12px;color:#4caf50;font-size:13px;"></span>
+    </div>
+</div>
+
+<script type="text/javascript">
+    (function () {
+        var PLUGIN_ID = '7c4b2f43-9d61-4f0e-8a51-3e9d2c6b7a10';
+        var config = null;
+
+        function setStatus(text) {
+            ['saveStatus', 'saveStatusBottom'].forEach(function (id) {
+                var el = document.getElementById(id);
+                if (el) { el.textContent = text; }
+            });
+        }
+
+        function val(id) { var el = document.getElementById(id); return el ? el.value : ''; }
+        function num(id, fallback) {
+            var n = parseInt(val(id), 10);
+            return isNaN(n) ? fallback : n;
+        }
+        function checked(id) { var el = document.getElementById(id); return !!(el && el.checked); }
+
+        function fill(cfg) {
+            config = cfg || {};
+            document.getElementById('artistAliases').value = config.ArtistAliases || '';
+            document.getElementById('apiKey').value = config.ApiKey || '';
+            document.getElementById('apiSecret').value = config.ApiSecret || '';
+            document.getElementById('sessionKey').value = config.SessionKey || '';
+            document.getElementById('username').value = config.Username || '';
+            document.getElementById('enableNowPlaying').checked = config.EnableNowPlaying !== false;
+            document.getElementById('enableScrobbling').checked = config.EnableScrobbling !== false;
+            document.getElementById('minScrobbleSeconds').value = config.MinScrobbleSeconds || 30;
+            document.getElementById('scrobblePercent').value = config.ScrobblePercent || 90;
+            document.getElementById('pendingTimeoutMinutes').value = config.PendingTimeoutMinutes || 10;
+        }
+
+        function save() {
+            if (!config) { return; }
+            setStatus('保存中…');
+            var payload = Object.assign({}, config, {
+                ArtistAliases: val('artistAliases'),
+                ApiKey: val('apiKey').trim(),
+                ApiSecret: val('apiSecret').trim(),
+                SessionKey: val('sessionKey').trim(),
+                Username: val('username').trim(),
+                EnableNowPlaying: checked('enableNowPlaying'),
+                EnableScrobbling: checked('enableScrobbling'),
+                MinScrobbleSeconds: num('minScrobbleSeconds', 30),
+                ScrobblePercent: num('scrobblePercent', 90),
+                PendingTimeoutMinutes: num('pendingTimeoutMinutes', 10)
+            });
+
+            ApiClient.updatePluginConfiguration(PLUGIN_ID, payload).then(function (result) {
+                Dashboard.processPluginConfigurationUpdateResult(result);
+                config = payload;
+                setStatus('已保存 ' + new Date().toLocaleTimeString());
+            }, function (err) {
+                console.error('[LastFM] save failed', err);
+                setStatus('保存失败：' + (err && err.statusText ? err.statusText : '未知错误'));
+            });
+        }
+
+        function init() {
+            document.getElementById('btnSave').addEventListener('click', save);
+            document.getElementById('btnSaveBottom').addEventListener('click', save);
+            ApiClient.getPluginConfiguration(PLUGIN_ID).then(fill, function (err) {
+                console.error('[LastFM] load failed', err);
+                setStatus('读取配置失败');
+            });
+        }
+
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', init);
+        } else {
+            init();
+        }
+    })();
+</script>
+</body>
+</html>

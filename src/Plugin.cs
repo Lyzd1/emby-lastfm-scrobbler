@@ -21,7 +21,7 @@ namespace Emby.Plugins.Lastfm
     /// Emby 4.9 plugin entry point: loads the configuration, wires the playback
     /// listener and exposes the dashboard configuration page.
     /// </summary>
-    public class Plugin : BasePlugin, IHasPluginConfiguration, IHasUIPages
+    public class Plugin : BasePlugin, IHasPluginConfiguration, IHasUIPages, IHasWebPages
     {
         public static readonly Guid PluginGuid = new Guid("7c4b2f43-9d61-4f0e-8a51-3e9d2c6b7a10");
 
@@ -186,16 +186,34 @@ namespace Emby.Plugins.Lastfm
         {
             get
             {
+                // v3.2：改用自带 HTML 配置页（GetPages + EmbeddedResourcePath），
+                // 以便把「艺术家别名表」和保存按钮放到页面最上方，原生 GenericEdit 页做不到。
                 if (_uiPages == null)
                 {
-                    _uiPages = new List<IPluginUIPageController>
-                    {
-                        new LastfmPageController(Id.ToString())
-                    };
+                    _uiPages = new List<IPluginUIPageController>();
                 }
 
                 return _uiPages;
             }
+        }
+
+        /// <summary>
+        /// 自带 HTML 配置页：/web/configurationpage?name=lastfm
+        /// </summary>
+        public IEnumerable<PluginPageInfo> GetPages()
+        {
+            return new[]
+            {
+                new PluginPageInfo
+                {
+                    Name = "lastfm",
+                    DisplayName = "Last.fm 记录",
+                    EnableInMainMenu = true,
+                    MenuIcon = "music_note",
+                    IsMainConfigPage = true,
+                    EmbeddedResourcePath = GetType().Namespace + ".configPage.html"
+                }
+            };
         }
 
         internal PluginConfiguration ConfigurationInternal => _configuration;
