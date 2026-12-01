@@ -186,11 +186,14 @@ namespace Emby.Plugins.Lastfm
         {
             get
             {
-                // v3.2：改用自带 HTML 配置页（GetPages + EmbeddedResourcePath），
-                // 以便把「艺术家别名表」和保存按钮放到页面最上方，原生 GenericEdit 页做不到。
+                // 原生 GenericEdit 页继续作为「插件设置」入口（Emby 4.10 的 /emby/UI/View 依赖它，
+                // 去掉会让设置页 500）；别名表快速编辑页另开一个独立页面。
                 if (_uiPages == null)
                 {
-                    _uiPages = new List<IPluginUIPageController>();
+                    _uiPages = new List<IPluginUIPageController>
+                    {
+                        new LastfmPageController(Id.ToString())
+                    };
                 }
 
                 return _uiPages;
@@ -206,11 +209,11 @@ namespace Emby.Plugins.Lastfm
             {
                 new PluginPageInfo
                 {
-                    Name = "lastfm",
-                    DisplayName = "Last.fm 记录",
+                    Name = "lastfm-config",
+                    DisplayName = "Last.fm 别名快编",
                     EnableInMainMenu = true,
                     MenuIcon = "music_note",
-                    IsMainConfigPage = true,
+                    IsMainConfigPage = false,
                     EmbeddedResourcePath = GetType().Namespace + ".configPage.html"
                 }
             };

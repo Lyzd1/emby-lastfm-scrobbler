@@ -22,7 +22,6 @@ namespace Emby.Plugins.Lastfm.Options
         {
             Name = "lastfm",
             DisplayName = "Last.fm 记录",
-            EmbeddedResourcePath = "configPage.html",
             EnableInMainMenu = true,
             MenuIcon = "music_note",
             IsMainConfigPage = true
