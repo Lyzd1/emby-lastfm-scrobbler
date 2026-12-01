@@ -32,6 +32,8 @@ namespace ArtistResolutionTests
             TestNetworkFailureDoesNotPersist();
             TestDefinitiveMissWritesPlaceholder();
             TestAliasHitSkipsApple();
+            TestShortNameNotStolen();
+            TestChooseName();
 
             Console.WriteLine(_failures == 0
                 ? "ALL TESTS PASSED"
@@ -106,9 +108,10 @@ namespace ArtistResolutionTests
                 AppleMusicNaming.FindAlbumArtist(accepted, "林俊杰", "伟大的渺小") == "林俊傑",
                 "step-a: album + artist both match -> 林俊傑");
 
+            // 专辑名精确相等且唯一 → 采信专辑条目里的官方名（跨语言情形靠这条兜住）。
             Check(
-                AppleMusicNaming.FindAlbumArtist(AlbumResponse(Album("Joker Xue", "天外来物")), "薛之谦", "天外来物") == null,
-                "step-a: transliterated artist rejected (falls back to step B)");
+                AppleMusicNaming.FindAlbumArtist(AlbumResponse(Album("Joker Xue", "天外来物")), "薛之谦", "天外来物") == "Joker Xue",
+                "step-a: unique exact album accepts官方名 (Joker Xue)");
         }
 
         private static void TestArtistCandidates()
@@ -120,9 +123,10 @@ namespace ArtistResolutionTests
             Check(
                 AppleMusicNaming.FindArtistName(ArtistResponse(Artist("林俊傑"), Artist("J.J.")), "林俊杰") == "林俊傑",
                 "step-b: 林俊杰 -> 林俊傑");
+            // 唯一候选不再无条件信任（曾把 优里 带到 森谷優里）；跨语言由 A 步专辑名精确相等兜底。
             Check(
-                AppleMusicNaming.FindArtistName(ArtistResponse(Artist("Fujii Kaze")), "藤井風") == "Fujii Kaze",
-                "step-b: single exact-name candidate trusted (藤井風 -> Fujii Kaze)");
+                AppleMusicNaming.FindArtistName(ArtistResponse(Artist("Fujii Kaze")), "藤井風") == null,
+                "step-b: 唯一但不同名的候选不再采信 (藤井風 交给 A 步)");
             Check(
                 AppleMusicNaming.FindArtistName(ArtistResponse(Artist("薛之谦")), "薛之谦") == "薛之谦",
                 "step-b: 薛之谦 -> 薛之谦");
@@ -256,6 +260,69 @@ namespace ArtistResolutionTests
             return ArtistNamePolicy.ResolveAsync(
                     libraryArtist, album, track, new Dictionary<string, string>(), resolver, CancellationToken.None)
                 .GetAwaiter().GetResult();
+        }
+
+        private static void TestChooseName()
+        {
+            Check(AppleMusicNaming.ChooseName("JJ Lin", "林俊傑", "林俊杰") == "林俊傑",
+                "choose: 歌手条目的简繁异写优先 (林俊杰 -> 林俊傑，不用 JJ Lin)");
+            Check(AppleMusicNaming.ChooseName("Yuuri", "优里", "优里") == "Yuuri",
+                "choose: 歌手条目同名重复项不覆盖专辑官方名 (优里 -> Yuuri)");
+            Check(AppleMusicNaming.ChooseName("Fujii Kaze", null, "藤井风") == "Fujii Kaze",
+                "choose: 专辑官方名兜住跨语言 (藤井风 -> Fujii Kaze)");
+            Check(AppleMusicNaming.ChooseName(null, "许嵩", "许嵩") == "许嵩",
+                "choose: 只有歌手条目同名时原样采用");
+            Check(AppleMusicNaming.ChooseName(null, null, "某歌手") == null,
+                "choose: 都没有 -> null（回退库内名）");
+        }
+
+        private static void TestShortNameNotStolen()
+        {
+            // 实测事故：优里 被 Apple 的 musicArtist 搜索带到 森谷優里（包含匹配）。
+            var artistResults = new AppleSearchResponse
+            {
+                resultCount = 3,
+                results = new[]
+                {
+                    new AppleSearchItem { wrapperType = "artist", artistName = "YURI" },
+                    new AppleSearchItem { wrapperType = "artist", artistName = "Yuuri" },
+                    new AppleSearchItem { wrapperType = "artist", artistName = "森谷優里" }
+                }
+            };
+            Check(AppleMusicNaming.FindArtistName(artistResults, "优里") == null,
+                "short name: 优里 不被 森谷優里 抢走");
+
+            // 专辑名精确相等但歌手是"包含关系"的别人 → 也要拒绝
+            var albumResults = new AppleSearchResponse
+            {
+                resultCount = 1,
+                results = new[]
+                {
+                    new AppleSearchItem
+                    {
+                        wrapperType = "collection", collectionType = "Album",
+                        artistName = "森谷優里", collectionName = "壱"
+                    }
+                }
+            };
+            Check(AppleMusicNaming.FindAlbumArtist(albumResults, "优里", "壱") == null,
+                "short name: 专辑精确相等也不采信 森谷優里");
+
+            // 正常情形：专辑精确相等且歌手是跨语言官方名 → 采信
+            var okResults = new AppleSearchResponse
+            {
+                resultCount = 1,
+                results = new[]
+                {
+                    new AppleSearchItem
+                    {
+                        wrapperType = "collection", collectionType = "Album",
+                        artistName = "Yuuri", collectionName = "壱"
+                    }
+                }
+            };
+            Check(AppleMusicNaming.FindAlbumArtist(okResults, "优里", "壱") == "Yuuri",
+                "short name: 优里/壱 -> Yuuri 正常采信");
         }
 
         private static void Check(bool condition, string message)

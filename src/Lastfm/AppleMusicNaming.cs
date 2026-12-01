@@ -62,6 +62,7 @@ namespace Emby.Plugins.Lastfm
 
             try
             {
+                string albumArtist = null;
                 if (!string.IsNullOrWhiteSpace(album))
                 {
                     var albumResponse = await SearchAsync(libraryArtist + " " + album.Trim(), "album", cancellationToken)
@@ -71,12 +72,11 @@ namespace Emby.Plugins.Lastfm
                         return null;
                     }
 
-                    var albumArtist = FindAlbumArtist(albumResponse, libraryArtist, album);
+                    albumArtist = FindAlbumArtist(albumResponse, libraryArtist, album);
                     if (albumArtist != null)
                     {
                         _logger?.Debug(LogPrefix + "Apple Music album match: '" + libraryArtist + "' / '" + album +
                                        "' -> artist '" + albumArtist + "'.");
-                        return albumArtist;
                     }
                 }
 
@@ -88,10 +88,12 @@ namespace Emby.Plugins.Lastfm
                 }
 
                 var resolved = FindArtistName(artistResponse, libraryArtist);
-                if (resolved != null)
+                var chosen = ChooseName(albumArtist, resolved, libraryArtist);
+                if (chosen != null && chosen != libraryArtist)
                 {
-                    _logger?.Debug(LogPrefix + "Apple Music artist match: '" + libraryArtist + "' -> '" + resolved + "'.");
-                    return resolved;
+                    _logger?.Debug(LogPrefix + "Apple Music name chosen: '" + libraryArtist + "' -> '" + chosen +
+                                   "' (album='" + (albumArtist ?? "-") + "', artist='" + (resolved ?? "-") + "').");
+                    return chosen;
                 }
 
                 // C：Apple 明确没有匹配项，返回库内名（写占位，避免每首歌重查）。
@@ -229,6 +231,7 @@ namespace Emby.Plugins.Lastfm
                 return null;
             }
 
+            var albumItems = new List<AppleSearchItem>();
             foreach (var item in response.results)
             {
                 if (item == null || string.IsNullOrWhiteSpace(item.artistName) ||
@@ -237,12 +240,44 @@ namespace Emby.Plugins.Lastfm
                     continue;
                 }
 
-                if (!IsAlbumItem(item))
+                if (IsAlbumItem(item))
                 {
-                    continue;
+                    albumItems.Add(item);
                 }
+            }
 
-                if (IsAlbumMatch(item.collectionName, album) && IsArtistMatch(item.artistName, libraryArtist))
+            // 第 1 遍：专辑名精确相等 + 歌手名精确相等（最高置信）
+            foreach (var item in albumItems)
+            {
+                if (IsAlbumExact(item.collectionName, album) && IsArtistExact(item.artistName, libraryArtist))
+                {
+                    return item.artistName.Trim();
+                }
+            }
+
+            // 第 2 遍：专辑名精确相等即可采信 Apple 给的歌手名。
+            // 专辑名是强唯一键，可覆盖「优里 壱 -> Yuuri」这类 Apple 只用官方拉丁名的情形；
+            // 不含泛化的包含匹配，避免被同专辑名的其他歌手串号。
+            AppleSearchItem uniqueExact = null;
+            var exactCount = 0;
+            foreach (var item in albumItems)
+            {
+                if (IsAlbumExact(item.collectionName, album))
+                {
+                    exactCount++;
+                    uniqueExact = item;
+                }
+            }
+
+            if (exactCount == 1 && !IsStrictSubstringOfOther(uniqueExact.artistName, libraryArtist))
+            {
+                return uniqueExact.artistName.Trim();
+            }
+
+            // 第 3 遍：专辑名包含匹配 + 歌手名精确相等（如「Message in a Bottle (伟大的渺小)」）
+            foreach (var item in albumItems)
+            {
+                if (IsAlbumMatch(item.collectionName, album) && IsArtistExact(item.artistName, libraryArtist))
                 {
                     return item.artistName.Trim();
                 }
@@ -273,17 +308,14 @@ namespace Emby.Plugins.Lastfm
                 candidates.Add(item);
             }
 
+            // 只接受「归一化后完全相等」的候选。容器匹配会把短名误配到更长的别人身上，
+            // 实测事故：「优里」被 森谷優里 命中。跨语言官方名由 A 步（专辑名精确相等）负责。
             foreach (var candidate in candidates)
             {
-                if (IsArtistMatch(candidate.artistName, libraryArtist))
+                if (IsArtistExact(candidate.artistName, libraryArtist))
                 {
                     return candidate.artistName.Trim();
                 }
-            }
-
-            if (candidates.Count == 1)
-            {
-                return candidates[0].artistName.Trim();
             }
 
             return null;
@@ -345,10 +377,82 @@ namespace Emby.Plugins.Lastfm
             return IsMatch(appleAlbum, libraryAlbum);
         }
 
-        /// <summary>歌手名匹配：相等或互相包含（含「库内名是 Apple 名的子串」）。</summary>
+        /// <summary>歌手名匹配：相等或互相包含。仅用于"宽松提示"，不得单独用于采信。</summary>
         public static bool IsArtistMatch(string appleArtist, string libraryArtist)
         {
             return IsMatch(appleArtist, libraryArtist);
+        }
+
+        /// <summary>歌手名严格匹配：归一化后完全相等（简繁等价只用于比较）。</summary>
+        public static bool IsArtistExact(string appleArtist, string libraryArtist)
+        {
+            return IsExact(appleArtist, libraryArtist);
+        }
+
+        /// <summary>专辑名严格匹配：归一化后完全相等。</summary>
+        public static bool IsAlbumExact(string appleAlbum, string libraryAlbum)
+        {
+            return IsExact(appleAlbum, libraryAlbum);
+        }
+
+        /// <summary>
+        /// 最终名选择（纯函数）：
+        /// 1) 歌手条目给出「只差简繁」的写法（林俊杰 -> 林俊傑）时优先，这是 Apple 的规范展示名；
+        /// 2) 否则用专辑条目换来的官方名（优里/壱 -> Yuuri、藤井風 -> Fujii Kaze）；
+        /// 3) 否则用歌手条目的同名结果（许嵩 -> 许嵩）；
+        /// 4) 都没有 -> null（调用方回退库内名）。
+        /// 明确不用：歌手条目里与库内名字符完全相同的结果去覆盖专辑条目的跨语言官方名
+        /// （Apple 存在「优里」「森谷優里」这类重复/无关条目）。
+        /// </summary>
+        internal static string ChooseName(string albumArtist, string exactArtist, string libraryArtist)
+        {
+            var library = (libraryArtist ?? string.Empty).Trim();
+            var album = (albumArtist ?? string.Empty).Trim();
+            var artist = (exactArtist ?? string.Empty).Trim();
+
+            var artistDiffersOnlyByScript = artist.Length > 0
+                && !string.Equals(artist, library, StringComparison.Ordinal)
+                && IsExact(artist, library);
+
+            if (artistDiffersOnlyByScript)
+            {
+                return artist;
+            }
+
+            if (album.Length > 0 && !IsStrictSubstringOfOther(album, library))
+            {
+                return album;
+            }
+
+            if (artist.Length > 0)
+            {
+                return artist;
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// 汉字段的"包含但不等"意味着另一个人（森谷優里 ⊃ 优里），不能采信；
+        /// 跨语言情形（优里 -> Yuuri）不构成包含关系，不受此限制。
+        /// </summary>
+        private static bool IsStrictSubstringOfOther(string appleArtist, string libraryArtist)
+        {
+            var apple = Normalize(appleArtist);
+            var library = Normalize(libraryArtist);
+            if (apple.Length <= library.Length || library.Length == 0)
+            {
+                return false;
+            }
+
+            return apple.IndexOf(library, StringComparison.Ordinal) >= 0;
+        }
+
+        private static bool IsExact(string appleValue, string libraryValue)
+        {
+            var apple = Normalize(appleValue);
+            var library = Normalize(libraryValue);
+            return apple.Length > 0 && string.Equals(apple, library, StringComparison.Ordinal);
         }
 
         private static bool IsMatch(string appleValue, string libraryValue)
