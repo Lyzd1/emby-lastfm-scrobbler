@@ -82,7 +82,7 @@ namespace Emby.Plugins.Lastfm.Options
 
         [DisplayName("艺术家别名表")]
         [Description("每行一条「库内名=提交名」，手工维护；未命中时自动查询 Apple Music 并写回本表（未命中也会写占位）。歌手名用 Apple 原文，专辑与曲名按最终歌手名的字形转换：繁体→s2t、简体→t2s、拉丁/假名→原样。")]
-        [EditMultiline(8)]
+        [EditMultiline(18)]
         public string ArtistAliases { get; set; } = string.Empty;
     }
 }
